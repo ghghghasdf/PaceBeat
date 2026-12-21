@@ -9,6 +9,7 @@ import com.pacebeat.app.data.db.TrackAnalysisCodec
 import com.pacebeat.app.data.db.toDomain
 import com.pacebeat.app.data.db.toEntity
 import com.pacebeat.app.data.local.LocalAudioImporter
+import com.pacebeat.app.data.local.deleteArtworkIfOrphaned
 import com.pacebeat.app.data.youtube.YouTubeExtractorService
 import com.pacebeat.app.domain.contract.AudioFileAnalyzer
 import com.pacebeat.app.domain.contract.LibraryStore
@@ -45,7 +46,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-const val CURRENT_ANALYSIS_VERSION = 4
+const val CURRENT_ANALYSIS_VERSION = 5
 
 internal class PlaylistGenerations {
     private val playlistGenerations = ConcurrentHashMap<String, Long>()
@@ -74,6 +75,7 @@ class LibraryRepository(
 ) : LibraryStore {
     private val cache = File(context.filesDir, "audio_cache")
     private val localAudio = File(context.filesDir, "local_audio")
+    private val cacheDir = context.cacheDir
     private val trackLocks = ConcurrentHashMap<String, Mutex>()
     private fun trackLock(id: String) = trackLocks.computeIfAbsent(id) { Mutex() }
     private val deletionLock = Mutex()
@@ -190,7 +192,10 @@ class LibraryRepository(
             saveImport(playlist, tracks)
             LocalImportResult(tracks.toList(), failed.toList())
         } catch (e: Exception) {
-            tracks.forEach { it.cachedFilePath?.let { path -> File(path).delete() } }
+            tracks.forEach {
+                deleteArtworkIfOrphaned(cacheDir, it.id) { false }
+                it.cachedFilePath?.let { path -> File(path).delete() }
+            }
             throw e
         }
     }
@@ -247,6 +252,9 @@ class LibraryRepository(
             withContext(NonCancellable) {
                 val failed = deleteRows().map(::File).filter {
                     (it.parentFile == cache || it.parentFile == localAudio) && it.isFile && !it.delete()
+                }
+                ids.forEach { id ->
+                    deleteArtworkIfOrphaned(cacheDir, id) { dao.getTrack(id) != null }
                 }
                 if (failed.isNotEmpty()) throw IOException("일부 음원 파일을 삭제할 수 없습니다.")
             }
@@ -330,7 +338,7 @@ class LibraryRepository(
                         TrackSourceType.YOUTUBE -> youtubeService.downloadAudioToCache(track.sourceUri, cache, id)
                         TrackSourceType.LOCAL -> {
                             val restored = try {
-                                localImporter.importAudio(Uri.parse(track.sourceUri))
+                                localImporter.importAudio(Uri.parse(track.sourceUri), track.id)
                             } catch (e: Exception) {
                                 throw IOException("원본 음원을 열 수 없습니다. 파일을 다시 추가하세요.", e)
                             }

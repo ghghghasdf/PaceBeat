@@ -4,6 +4,7 @@ import com.pacebeat.app.domain.model.BeatAnalysisResult
 import com.pacebeat.app.domain.model.TempoSegment
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.ln1p
 import kotlin.math.roundToInt
@@ -17,17 +18,35 @@ class BeatAnalyzer {
         const val OCTAVE_TOLERANCE = 0.03
         const val STEP_SECONDS = 2
         const val MIN_SEGMENT_MS = 9_000L
+        const val MAX_BPM = 210.0
+        const val BASS_WEIGHT = 2.2
+        const val PRESENCE_WEIGHT = 0.5
     }
 
     private data class Peak(val bpm: Double, val score: Double)
 
+    private class Onsets(
+        val combined: FloatArray, val bass: FloatArray, val presence: FloatArray,
+        val fps: Double, val activeStart: Int, val activeEnd: Int, val duration: Long
+    ) {
+        val startMs = (activeStart * 1000.0 / fps).roundToLong()
+        val endMs = minOf(duration, (activeEnd * 1000.0 / fps).roundToLong())
+        fun frameAt(ms: Long) = if (ms >= endMs) activeEnd else
+            (ms * fps / 1000).roundToInt().coerceAtLeast(activeStart)
+    }
+
     fun analyzePcm(samples: FloatArray, sampleRate: Int): BeatAnalysisResult =
         StreamingSession(sampleRate).apply { append(samples) }.finish()
 
-    private fun analyzeOnsets(onset: FloatArray, fps: Double, duration: Long): BeatAnalysisResult {
+    private fun analyzeOnsets(onsets: Onsets): BeatAnalysisResult {
+        val onset = onsets.combined
+        val fps = onsets.fps
+        val startMs = onsets.startMs
+        val endMs = onsets.endMs
+        val duration = onsets.duration
         val width = (8 * fps).roundToInt()
         val step = (STEP_SECONDS * fps).roundToInt()
-        val starts = (0..onset.size - width step step).toList()
+        val starts = (onsets.activeStart..onsets.activeEnd - width step step).toList()
         val energy = starts.map { start ->
             (start until start + width).sumOf { onset[it].toDouble() } / width
         }
@@ -40,21 +59,26 @@ class BeatAnalyzer {
             if (peaks.isEmpty()) null else TempoWindow((start + width / 2) * 1000.0 / fps, peaks)
         }
         val coarse = if (windows.isEmpty()) {
-            val bpm = tempo(onset, fps, 0, onset.size).firstOrNull()?.bpm
+            val bpm = tempo(onset, fps, onsets.activeStart, onsets.activeEnd).firstOrNull()?.bpm
                 ?: return steady(duration, 120.0, 0.0, 0.0)
-            listOf(TempoSegment(0, duration, bpm))
-        } else segments(windows, duration)
-        val refined = refineSegments(coarse, onset, fps)
-        val snapped = refineBoundaries(refined, onset, fps)
-        val final = consolidate(snapped, onset, fps)
-        val mean = final.sumOf { it.length * it.bpm } / duration
-        val variance = sqrt(final.sumOf { it.length * (it.bpm - mean) * (it.bpm - mean) } / duration) / mean
+            listOf(TempoSegment(startMs, endMs, bpm))
+        } else segments(windows, startMs, endMs)
+        val refined = refineSegments(coarse, onsets)
+        val corrected = refined.map { resolveFourThirds(it, onsets) }
+        val merged = consolidate(corrected, onsets, mergeShort = false)
+        val final = consolidate(refineBoundaries(merged, onsets), onsets)
+        val activeDuration = endMs - startMs
+        val mean = final.sumOf { it.length * it.bpm } / activeDuration
+        val variance = sqrt(final.sumOf { it.length * (it.bpm - mean) * (it.bpm - mean) } / activeDuration) / mean
         val bpm = dominantTempo(final)
         if (final.size == 1 || variance < THRESHOLD) {
-            val fixed = if (final.size == 1) bpm else measure(TempoSegment(0, duration, bpm), onset, fps).bpm
-            return steady(duration, fixed, phase(onset, 60 * fps / fixed) * 1000 / fps, 100 * variance)
+            val fitted = if (final.size == 1) bpm else measure(TempoSegment(startMs, endMs, bpm), onsets).bpm
+            return steadyGrid(onsets, fitted, 100 * variance)
         }
-        return BeatAnalysisResult(bpm, track(onset, fps, final), final, true, 100 * variance, duration)
+        val full = final.toMutableList()
+        full[0] = full.first().copy(startMs = 0)
+        full[full.lastIndex] = full.last().copy(endMs = duration)
+        return BeatAnalysisResult(bpm, track(onsets, full), full, true, 100 * variance, duration)
     }
 
     inner class StreamingSession(private val sampleRate: Int) {
@@ -70,9 +94,9 @@ class BeatAnalyzer {
         private val previous = DoubleArray(WINDOW / 2)
         private val weights = DoubleArray(previous.size) { k ->
             when (k * sampleRate.toDouble() / WINDOW) {
-                in 30.0..<180.0 -> 2.2
+                in 30.0..<180.0 -> BASS_WEIGHT
                 in 180.0..<600.0 -> 1.3
-                in 600.0..<3500.0 -> 0.5
+                in 600.0..<3500.0 -> PRESENCE_WEIGHT
                 in 3500.0..9000.0 -> 0.7
                 else -> 0.0
             }
@@ -82,6 +106,9 @@ class BeatAnalyzer {
         private var filled = WINDOW * 3 / 4
         private var sampleCount = 0L
         private var strength = FloatArray(4096)
+        private var bass = FloatArray(strength.size)
+        private var presence = FloatArray(strength.size)
+        private var rms = FloatArray(strength.size)
         private var frames = 0
 
         fun append(samples: FloatArray, count: Int = samples.size) {
@@ -98,16 +125,37 @@ class BeatAnalyzer {
         }
 
         private fun emitFrame() {
-            for (i in real.indices) real[i] = hann[i] * frame[i]
+            var energy = 0.0
+            for (i in real.indices) {
+                val sample = frame[i].toDouble()
+                energy += sample * sample
+                real[i] = hann[i] * sample
+            }
             imaginary.fill(0.0)
             fft.transform(real, imaginary)
             var flux = 0.0
+            var bassFlux = 0.0
+            var presenceFlux = 0.0
             for (k in 1 until previous.size) {
                 val magnitude = ln1p(sqrt(real[k] * real[k] + imaginary[k] * imaginary[k]))
-                flux += weights[k] * (magnitude - previous[k]).coerceAtLeast(0.0)
+                val increase = (magnitude - previous[k]).coerceAtLeast(0.0)
+                flux += weights[k] * increase
+                when (weights[k]) {
+                    BASS_WEIGHT -> bassFlux += increase
+                    PRESENCE_WEIGHT -> presenceFlux += increase
+                }
                 previous[k] = magnitude
             }
-            if (frames == strength.size) strength = strength.copyOf(frames + frames / 2)
+            if (frames == strength.size) {
+                val size = frames + frames / 2
+                strength = strength.copyOf(size)
+                bass = bass.copyOf(size)
+                presence = presence.copyOf(size)
+                rms = rms.copyOf(size)
+            }
+            rms[frames] = sqrt(energy / WINDOW).toFloat()
+            bass[frames] = bassFlux.toFloat()
+            presence[frames] = presenceFlux.toFloat()
             strength[frames++] = flux.toFloat()
             frame.copyInto(frame, 0, hop)
             filled = WINDOW - hop
@@ -121,29 +169,48 @@ class BeatAnalyzer {
                 emitFrame()
             }
             val fps = sampleRate.toDouble() / hop
+            val threshold = rms.max() * 0.001
+            if (threshold == 0.0) return steady(duration, 120.0, 0.0, 0.0)
+            var start = rms.indexOfFirst { it >= threshold }
+            var end = rms.indexOfLast { it >= threshold } + 1
+            val padding = (0.25 * fps).roundToInt()
+            if (start < 0 || end - start < 8 * fps) {
+                start = 0
+                end = frames
+            } else {
+                start = if (start >= fps) start - padding else 0
+                end = if (frames - end >= fps) end + padding else frames
+            }
+            val onset = envelope(strength, fps)
+            if (onset.none { it > 0 }) return steady(duration, 120.0, 0.0, 0.0)
+            return analyzeOnsets(Onsets(onset, envelope(bass, fps), envelope(presence, fps), fps, start, end, duration))
+        }
+
+        private fun envelope(flux: FloatArray, fps: Double): FloatArray {
             val radius = (0.175 * fps).roundToInt()
             val onset = FloatArray(frames)
             var sum = 0.0
             var left = 0
             var right = 0
             for (i in onset.indices) {
-                while (right < minOf(frames, i + radius + 1)) sum += strength[right++]
-                while (left < i - radius) sum -= strength[left++]
-                onset[i] = (strength[i] - sum / (right - left)).coerceAtLeast(0.0).toFloat()
+                while (right < minOf(frames, i + radius + 1)) sum += flux[right++]
+                while (left < i - radius) sum -= flux[left++]
+                onset[i] = (flux[i] - sum / (right - left)).coerceAtLeast(0.0).toFloat()
             }
             val peak = onset.max()
-            if (peak <= 0) return steady(duration, 120.0, 0.0, 0.0)
-            for (i in onset.indices) onset[i] /= peak
-            return analyzeOnsets(onset, fps, duration)
+            if (peak > 0) for (i in onset.indices) onset[i] /= peak
+            return onset
         }
     }
 
     private fun tempo(
-        signal: FloatArray, fps: Double, start: Int, end: Int, anchor: Double? = null
+        signal: FloatArray, fps: Double, start: Int, end: Int, fit: ((Double) -> Boolean)? = null
     ): List<Peak> {
-        val first = (fps * 60 / 200).roundToInt().coerceAtLeast(1)
+        val minPeriod = 60.0 * fps / MAX_BPM
+        val first = floor(minPeriod).toInt().coerceAtLeast(1)
+        val firstQuarter = ceil(4.0 * minPeriod).toInt()
         val last = minOf(fps.roundToInt(), (end - start) / 2)
-        if (last < first) return emptyList()
+        if (last < minPeriod) return emptyList()
         val correlation = DoubleArray(minOf(end - start, last * 4 + 3))
         for (lag in maxOf(1, first - 2) until correlation.size) {
             var sum = 0.0
@@ -152,7 +219,7 @@ class BeatAnalyzer {
         }
         val scores = DoubleArray(last * 4 + 2)
         // Fractional spacing prevents integer-lag rounding errors from favoring half time.
-        for (quarter in first * 4..last * 4) {
+        for (quarter in firstQuarter..last * 4) {
             val lag = quarter / 4.0
             var score = 0.0
             for (multiple in 1..4) {
@@ -164,16 +231,16 @@ class BeatAnalyzer {
             }
             scores[quarter] = score * (1 - 0.12 * abs(ln(120 * lag / (60 * fps))))
         }
-        val maxima = (first * 4..last * 4).filter { i ->
+        val maxima = (firstQuarter..last * 4).filter { i ->
             scores[i] > scores[i - 1] && scores[i] >= scores[i + 1]
         }.sortedByDescending { scores[it] }
         val peaks = mutableListOf<Peak>()
         for (i in maxima) {
             val bpm = 240 * fps / i
             if (peaks.any { near(it.bpm, bpm) }) continue
-            if (anchor != null && !sameFamily(bpm, anchor)) continue
-            val refined = if (anchor == null) bpm else {
-                fitTempo(signal, fps, start, end, correlation, i / 4.0, first, last)
+            if (fit != null && !fit(bpm)) continue
+            val refined = if (fit == null) bpm else {
+                fitTempo(signal, fps, start, end, correlation, i / 4.0, minPeriod, last)
             }
             peaks.add(Peak(refined, scores[i] / scores[maxima.first()]))
         }
@@ -182,7 +249,7 @@ class BeatAnalyzer {
 
     private fun fitTempo(
         signal: FloatArray, fps: Double, start: Int, end: Int, correlation: DoubleArray,
-        lagEstimate: Double, first: Int, last: Int
+        lagEstimate: Double, minPeriod: Double, last: Int
     ): Double {
         var period = lagEstimate
         val peak = period.roundToInt()
@@ -207,14 +274,14 @@ class BeatAnalyzer {
             }
             numerator += if (multiple == 1) period * weight else multiple * moment
             denominator += multiple.toDouble() * multiple * weight
-            if (denominator > 0) period = (numerator / denominator).coerceIn(first.toDouble(), last.toDouble())
+            if (denominator > 0) period = (numerator / denominator).coerceIn(minPeriod, last.toDouble())
             multiple += maxOf(1, multiple / 4)
         }
         val bpm = 60 * fps / period
         val nearest = bpm.roundToInt().toDouble()
-        // Stabilize whole-BPM estimates only if rounding moves the final beat less than half a frame.
+        // Stabilize whole-BPM estimates only if rounding moves the final beat less than one hop.
         val drift = abs(bpm - nearest) * (end - start) / bpm
-        return if (drift < 0.5) nearest else bpm
+        return if (drift < 1.0) nearest else bpm
     }
 
     private fun peakOffset(left: Double, center: Double, right: Double): Double {
@@ -231,17 +298,165 @@ class BeatAnalyzer {
         }
     }
 
-    private fun phase(signal: FloatArray, period: Double, start: Int = 0, end: Int = signal.size): Double {
-        val scores = foldedPulse(signal, period, start, end)
+    private fun displacement(from: Double, to: Double, period: Double) =
+        (to - from + period / 2).mod(period) - period / 2
+
+    private fun phase(scores: DoubleArray, period: Double, reference: Double? = null): Double {
         val bins = scores.size
-        val best = scores.indices.maxBy { scores[it] }
+        var best = scores.indices.maxBy { scores[it] }
+        if (reference != null) {
+            val threshold = 0.95 * scores[best]
+            best = scores.indices.filter {
+                scores[it] >= threshold && scores[it] >= scores[(it + bins - 1) % bins] &&
+                    scores[it] >= scores[(it + 1) % bins]
+            }.minBy { abs(displacement(reference, it * period / bins, period)) }
+        }
         val offset = peakOffset(scores[(best + bins - 1) % bins], scores[best], scores[(best + 1) % bins])
-        return if (best == bins - 1) 0.0 else (best + offset).coerceAtLeast(0.0) * period / bins
+        return ((best + offset) * period / bins).mod(period)
     }
 
-    private fun steady(duration: Long, bpm: Double, phase: Double, variance: Double): BeatAnalysisResult {
-        val count = ceil((duration - phase) * bpm / 60_000).toInt().coerceAtLeast(0)
-        val beats = List(count) { (phase + it * 60_000.0 / bpm).roundToLong() }
+    private fun steadyGrid(onsets: Onsets, fitted: Double, variance: Double): BeatAnalysisResult {
+        val fps = onsets.fps
+        val start = onsets.activeStart
+        val end = onsets.activeEnd
+        var bpm = fitted
+        var period = 60 * fps / bpm
+        val fold = foldedPulse(onsets.combined, period, start, end)
+        var origin = phase(fold, period)
+        val integer = fitted.roundToInt().toDouble()
+        if (integer != fitted && abs(integer - fitted) <= 0.10) {
+            val roundedPeriod = 60 * fps / integer
+            val rounded = foldedPulse(onsets.combined, roundedPeriod, start, end)
+            if (rounded.max() >= fold.max()) {
+                // Preserve the same lobe at the midpoint when two subdivisions are nearly tied.
+                val midpoint = (start + end) / 2.0
+                val reference = origin + ((midpoint - origin) / period).roundToInt() * period
+                origin = phase(rounded, roundedPeriod, reference)
+                period = roundedPeriod
+                bpm = integer
+            }
+        }
+        val bridged = bridgePlateaus(onsets, period)
+        return steady(onsets.duration, bpm, origin * 1000 / fps, variance, bridged)
+    }
+
+    private data class Plateau(
+        val start: Int, val end: Int, val phase: Double, val fold: DoubleArray, val gapBefore: Boolean
+    )
+
+    private fun plateaus(onsets: Onsets, period: Double): List<Plateau> {
+        val fps = onsets.fps
+        val tolerance = 0.016 * fps
+        fun frame(second: Int) = onsets.activeStart + (second * fps).roundToInt()
+        val seconds = floor((onsets.activeEnd - onsets.activeStart) / fps).toInt()
+        val phases = (0..seconds - 12 step STEP_SECONDS).map { second ->
+            val fold = foldedPulse(onsets.combined, period, frame(second), frame(second + 12))
+            val best = fold.indices.maxBy { fold[it] }
+            val peak = fold[best]
+            val rival = (3..fold.size - 3).maxOf { fold[(best + it) % fold.size] }
+            if (peak > 0 && peak >= 4 * fold.average() && peak >= 1.5 * rival) phase(fold, period) else null
+        }
+        fun refit(start: Int, end: Int, gapBefore: Boolean): Plateau {
+            val fold = foldedPulse(onsets.combined, period, start, end)
+            val mean = fold.average()
+            for (i in fold.indices) fold[i] /= mean
+            val support = start until end
+            val first = support.first { onsets.combined[it] > 0 }
+            val last = support.last { onsets.combined[it] > 0 }
+            return Plateau(first, last + 1, phase(fold, period), fold, gapBefore)
+        }
+        fun separate(a: Plateau, b: Plateau): Boolean {
+            val delta = abs(displacement(a.phase, b.phase, period))
+            if (!b.gapBefore || delta < maxOf(0.045 * fps, 0.12 * period) || delta >= 0.45 * period) return false
+            val shared = a.fold.indices.maxOf { a.fold[it] + b.fold[it] }
+            return a.fold.max() + b.fold.max() >= 1.25 * shared
+        }
+        val result = mutableListOf<Plateau>()
+        var gap = false
+        var i = 0
+        while (i < phases.size) {
+            val initial = phases[i]
+            if (initial == null) {
+                gap = true
+                i++
+                continue
+            }
+            var low = 0.0
+            var high = 0.0
+            var j = i + 1
+            while (j < phases.size) {
+                val delta = displacement(initial, phases[j] ?: break, period)
+                low = minOf(low, delta)
+                high = maxOf(high, delta)
+                if (high - low > tolerance) break
+                j++
+            }
+            if (j - i < 10) {
+                i++
+                continue
+            }
+            val start = frame(i * STEP_SECONDS + 5)
+            val end = frame((j - 1) * STEP_SECONDS + 7)
+            var current = refit(start, end, gap)
+            while (result.isNotEmpty() && !separate(result.last(), current)) {
+                val previous = result.removeAt(result.lastIndex)
+                current = refit(previous.start, end, previous.gapBefore)
+            }
+            result.add(current)
+            gap = false
+            i = j
+        }
+        return result
+    }
+
+    private fun bridgePlateaus(onsets: Onsets, period: Double): List<Long>? {
+        val plateaus = plateaus(onsets, period)
+        if (plateaus.size < 2) return null
+        val beats = mutableListOf<Long>()
+        var beat = plateaus.first().phase
+        fun ms() = (beat * 1000 / onsets.fps).roundToLong()
+        for ((left, right) in plateaus.zipWithNext()) {
+            val delta = displacement(left.phase, right.phase, period)
+            var from = ((left.end - beat) / period).roundToInt()
+            var to = ((right.start - beat - delta) / period).roundToInt()
+            if (abs(delta) > (to - from) * 0.01 * period) return null
+            // Use the window centers instead of their half-step margins if millisecond rounding
+            // would push an interval beyond the 1% limit.
+            val periodMs = period * 1000 / onsets.fps
+            val limitMs = if (delta < 0) periodMs - ceil(0.99 * periodMs) else floor(1.01 * periodMs) - periodMs
+            val required = ceil(abs(delta) * 1000 / onsets.fps / limitMs).toInt()
+            if (to - from < required) {
+                from = floor((left.end - onsets.fps - beat) / period).toInt()
+                to = ceil((right.start + onsets.fps - beat - delta) / period).toInt()
+                if (to - from < required) return null
+            }
+            repeat(from) {
+                beats.add(ms())
+                beat += period
+            }
+            val count = to - from
+            repeat(count) {
+                beats.add(ms())
+                beat += period + delta / count
+            }
+        }
+        while (ms() < onsets.duration) {
+            beats.add(ms())
+            beat += period
+        }
+        return beats
+    }
+
+    private fun steady(
+        duration: Long, bpm: Double, phase: Double, variance: Double, bridged: List<Long>? = null
+    ): BeatAnalysisResult {
+        val beats = bridged ?: buildList {
+            var beat = phase
+            while (beat.roundToLong() < duration) {
+                add(beat.roundToLong())
+                beat += 60_000 / bpm
+            }
+        }
         return BeatAnalysisResult(bpm, beats, listOf(TempoSegment(0, duration, bpm)), false, variance, duration)
     }
 
@@ -253,7 +468,7 @@ class BeatAnalyzer {
 
     private data class TempoWindow(val centerMs: Double, val peaks: List<Peak>)
 
-    private fun segments(windows: List<TempoWindow>, duration: Long): List<TempoSegment> {
+    private fun segments(windows: List<TempoWindow>, startMs: Long, endMs: Long): List<TempoSegment> {
         val families = mutableListOf<Double>()
         for (peak in windows.flatMap { it.peaks }.sortedByDescending { it.score }) {
             if (families.none { sameFamily(it, peak.bpm) }) families.add(peak.bpm)
@@ -286,7 +501,7 @@ class BeatAnalyzer {
         }
         val result = mutableListOf<TempoSegment>()
         var state = families.indices.maxBy { scores[it] }
-        var end = duration
+        var end = endMs
         for (i in windows.lastIndex downTo 1) {
             val from = previous[i][state]
             if (from == state) continue
@@ -295,14 +510,12 @@ class BeatAnalyzer {
             state = from
             end = boundary
         }
-        result.add(TempoSegment(0, end, families[state]))
+        result.add(TempoSegment(startMs, end, families[state]))
         return result.asReversed()
     }
 
-    private fun refineSegments(
-        coarse: List<TempoSegment>, onset: FloatArray, fps: Double
-    ): List<TempoSegment> {
-        val refined = coarse.map { measure(it, onset, fps) }
+    private fun refineSegments(coarse: List<TempoSegment>, onsets: Onsets): List<TempoSegment> {
+        val refined = coarse.map { measure(it, onsets) }
         return refined.mapIndexed { i, seg ->
             // A sparse half-time pulse can still describe a small change in the neighboring grid.
             val doubled = seg.bpm * 2
@@ -312,10 +525,10 @@ class BeatAnalyzer {
         }
     }
 
-    private fun measure(segment: TempoSegment, onset: FloatArray, fps: Double): TempoSegment {
-        val start = (segment.startMs * fps / 1000).roundToInt()
-        val end = (segment.endMs * fps / 1000).roundToInt().coerceAtMost(onset.size)
-        val peaks = tempo(onset, fps, start, end, segment.bpm)
+    private fun measure(segment: TempoSegment, onsets: Onsets): TempoSegment {
+        val start = onsets.frameAt(segment.startMs)
+        val end = onsets.frameAt(segment.endMs)
+        val peaks = tempo(onsets.combined, onsets.fps, start, end) { sameFamily(it, segment.bpm) }
         val best = peaks.firstOrNull() ?: return segment
         val other = peaks.firstOrNull {
             it.score >= 0.8 * best.score && !near(it.bpm, best.bpm) && sameFamily(it.bpm, best.bpm)
@@ -323,23 +536,75 @@ class BeatAnalyzer {
         val fast = maxOf(best.bpm, other.bpm)
         val slow = minOf(best.bpm, other.bpm)
         // Comparable combs are common at double time. Check whether every other pulse is weaker.
-        val accents = foldedPulse(onset, 120 * fps / fast, start, end)
-        val strong = accents.indices.maxBy { accents[it] }
-        val opposite = strong + accents.size / 2
-        val weak = maxOf(accents[opposite % accents.size], accents[(opposite + 1) % accents.size])
-        val preferFast = fast * slow < 120 * 120 || weak >= 0.8 * accents[strong]
+        fun evenAccents(signal: FloatArray): Boolean {
+            val accents = foldedPulse(signal, 120 * onsets.fps / fast, start, end)
+            val strong = accents.indices.maxBy { accents[it] }
+            val opposite = strong + accents.size / 2
+            val weak = maxOf(accents[opposite % accents.size], accents[(opposite + 1) % accents.size])
+            return weak >= 0.8 * accents[strong]
+        }
+        val preferFast = fast * slow < 120 * 120 ||
+            evenAccents(onsets.combined) && evenAccents(onsets.bass) && evenAccents(onsets.presence)
         return segment.copy(bpm = if (preferFast) fast else slow)
+    }
+
+    private fun resolveFourThirds(segment: TempoSegment, onsets: Onsets): TempoSegment {
+        val target = segment.bpm * 0.75
+        if (target !in 60.0..MAX_BPM) return segment
+        val start = onsets.frameAt(segment.startMs)
+        val end = onsets.frameAt(segment.endMs)
+        val signal = onsets.combined
+        val peaks = tempo(signal, onsets.fps, start, end) { near(it, segment.bpm) || near(it, target) }
+        val current = peaks.firstOrNull { near(it.bpm, segment.bpm) } ?: return segment
+        val candidate = peaks.firstOrNull { near(it.bpm, target) } ?: return segment
+        if (candidate.score < 0.8 * current.score) return segment
+
+        // Tresillo can win the comb at 4:3, but the underlying meter repeats at two and four beats.
+        val smoothed = DoubleArray(end - start) {
+            val i = start + it
+            signal[maxOf(start, i - 1)] + 2.0 * signal[i] + signal[minOf(end - 1, i + 1)]
+        }
+        for (beats in 2..4 step 2) {
+            val spacing = beats * 60 * onsets.fps
+            val original = recurrence(smoothed, (spacing / segment.bpm).roundToInt())
+            val alternative = recurrence(smoothed, (spacing / candidate.bpm).roundToInt())
+            if (alternative <= original) return segment
+        }
+        return segment.copy(bpm = candidate.bpm)
+    }
+
+    private fun recurrence(signal: DoubleArray, lag: Int): Double {
+        val n = signal.size - lag
+        if (n < 2) return 0.0
+        var x = 0.0
+        var y = 0.0
+        var xx = 0.0
+        var yy = 0.0
+        var xy = 0.0
+        for (i in 0 until n) {
+            val a = signal[i]
+            val b = signal[i + lag]
+            x += a
+            y += b
+            xx += a * a
+            yy += b * b
+            xy += a * b
+        }
+        val vx = xx - x * x / n
+        val vy = yy - y * y / n
+        return if (vx <= 0 || vy <= 0) 0.0 else (xy - x * y / n) / sqrt(vx * vy)
     }
 
     private val TempoSegment.length get() = endMs - startMs
 
     private fun consolidate(
-        segments: List<TempoSegment>, onset: FloatArray, fps: Double
+        segments: List<TempoSegment>, onsets: Onsets, mergeShort: Boolean = true
     ): List<TempoSegment> {
         val result = segments.toMutableList()
         while (result.size > 1) {
             var i = (0 until result.lastIndex).firstOrNull { sameFamily(result[it].bpm, result[it + 1].bpm) }
             if (i == null) {
+                if (!mergeShort) break
                 val short = result.indices.minBy { result[it].length }
                 if (result[short].length >= MIN_SEGMENT_MS) break
                 i = if (short == 0 || short < result.lastIndex && result[short + 1].length > result[short - 1].length)
@@ -348,7 +613,7 @@ class BeatAnalyzer {
             val left = result[i]
             val right = result.removeAt(i + 1)
             val anchor = if (left.length >= right.length) left.bpm else right.bpm
-            result[i] = measure(TempoSegment(left.startMs, right.endMs, anchor), onset, fps)
+            result[i] = measure(TempoSegment(left.startMs, right.endMs, anchor), onsets)
         }
         return result
     }
@@ -370,26 +635,29 @@ class BeatAnalyzer {
         fun atOrAfter(ms: Double) = origin + ceil((ms - origin) / period) * period
     }
 
-    private fun grid(segment: TempoSegment, signal: FloatArray, fps: Double): Grid {
-        val start = (segment.startMs * fps / 1000).roundToInt()
-        val end = (segment.endMs * fps / 1000).roundToInt().coerceAtMost(signal.size)
+    private fun grid(segment: TempoSegment, onsets: Onsets): Grid {
+        val start = onsets.frameAt(segment.startMs)
+        val end = onsets.frameAt(segment.endMs)
         val period = 60_000 / segment.bpm
-        return Grid(phase(signal, period * fps / 1000, start, end) * 1000 / fps, period)
+        val frames = period * onsets.fps / 1000
+        val origin = phase(foldedPulse(onsets.combined, frames, start, end), frames)
+        return Grid(origin * 1000 / onsets.fps, period)
     }
 
     private fun refineBoundaries(
-        segments: List<TempoSegment>, signal: FloatArray, fps: Double
+        segments: List<TempoSegment>, onsets: Onsets
     ): List<TempoSegment> {
         if (segments.size < 2) return segments
         val result = segments.toMutableList()
+        val fps = onsets.fps
         val radius = (0.025 * fps).roundToInt()
         fun strength(ms: Double): Double {
             val frame = (ms * fps / 1000).roundToInt()
-            val range = maxOf(0, frame - radius)..minOf(signal.lastIndex, frame + radius)
-            return range.maxOf { signal[it] }.toDouble()
+            val range = maxOf(onsets.activeStart, frame - radius)..minOf(onsets.activeEnd - 1, frame + radius)
+            return range.maxOf { onsets.combined[it] }.toDouble()
         }
         fun baseline(segment: TempoSegment): Double {
-            val grid = grid(segment, signal, fps)
+            val grid = grid(segment, onsets)
             var beat = grid.atOrAfter(segment.startMs.toDouble())
             var total = 0.0
             var count = 0
@@ -412,8 +680,8 @@ class BeatAnalyzer {
             if (leftMean == 0.0 || rightMean == 0.0) continue
 
             // A small tempo error can move the local phase beyond the onset tolerance.
-            val left = grid(before.copy(startMs = lo), signal, fps)
-            val right = grid(after.copy(endMs = hi), signal, fps)
+            val left = grid(before.copy(startMs = lo), onsets)
+            val right = grid(after.copy(endMs = hi), onsets)
             var cut = right.atOrAfter(lo.toDouble())
             var beat = left.atOrAfter(cut - left.period / 2)
             var score = 0.0
@@ -440,14 +708,14 @@ class BeatAnalyzer {
         return result
     }
 
-    private fun track(signal: FloatArray, fps: Double, segments: List<TempoSegment>): List<Long> {
+    private fun track(onsets: Onsets, segments: List<TempoSegment>): List<Long> {
         val beats = mutableListOf<Long>()
         for ((i, segment) in segments.withIndex()) {
-            val grid = grid(segment, signal, fps)
+            val grid = grid(segment, onsets)
             val next = segments.getOrNull(i + 1)
             val stop = if (next == null) segment.endMs.toDouble()
                 else segment.endMs - minOf(grid.period, 60_000 / next.bpm) / 2
-            val lead = if (i == 0) 1000 / fps else grid.period / 2
+            val lead = if (i == 0) 1000 / onsets.fps else grid.period / 2
             var beat = grid.atOrAfter(segment.startMs - lead)
             while (beat.roundToLong() < stop) {
                 beats.add(beat.roundToLong().coerceAtLeast(segment.startMs))

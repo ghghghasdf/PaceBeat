@@ -9,6 +9,7 @@ import com.pacebeat.app.domain.model.Track
 import com.pacebeat.app.domain.model.TrackSourceType
 import kotlin.math.roundToLong
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BpmMatcherTest {
@@ -260,6 +261,34 @@ class BpmMatcherTest {
         ).speed, 0f)
         assertEquals(1f, matcher.computeMatchForTrack(track.copy(detectedBpm = null),
             170, FAST_FIRST, true).speed, 0f)
+    }
+
+    @Test fun steadyPhaseBridgeSurvivesStaleVariableTempoOverride() {
+        val beats = List(294) { i -> 153L + 375L * i - ((i - 98) * 2).coerceIn(0, 75) }
+        val steady = track.copy(
+            durationMs = 110_000, detectedBpm = 160.0, beatsMs = beats,
+            tempoSegments = listOf(TempoSegment(0, 110_000, 160.0)),
+            disableVariableTempo = true
+        )
+        for (mode in listOf(MATCH_180, MATCH_90)) {
+            val subdivision = if (mode == MATCH_90) 2 else 1
+            for (shift in listOf(false, true)) {
+                val adjusted = steady.copy(halfBeatShift = shift, beatOffsetMs = 17)
+                val ticks = matcher.buildMetronomeTicks(adjusted, 180, mode)
+                assertEquals(beats.size * subdivision, ticks.size)
+                ticks.forEachIndexed { i, tick ->
+                    assertEquals(i, tick.tickIndex)
+                    if (i > 0) assertTrue(tick.mediaTimeUs > ticks[i - 1].mediaTimeUs)
+                    val beat = i.toDouble() / subdivision + if (shift) 0.5 else 0.0
+                    val phase = when {
+                        beat <= 98 -> 153
+                        beat >= 136 -> 78
+                        else -> return@forEachIndexed
+                    }
+                    assertEquals(beat * 375 + phase + 17, tick.mediaTimeUs / 1000.0, 1.0)
+                }
+            }
+        }
     }
 
     @Test fun halfSpeedAddsSecondaryTicks() {

@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Looper
 import androidx.annotation.OptIn
@@ -14,6 +15,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.pacebeat.app.data.local.artworkFile
+import com.pacebeat.app.data.local.cacheArtwork
 import com.pacebeat.app.domain.contract.BpmMatchCalculator
 import com.pacebeat.app.domain.contract.LibraryStore
 import com.pacebeat.app.domain.contract.PlaybackController
@@ -28,6 +31,7 @@ import com.pacebeat.app.domain.model.SpeedMatchMode
 import com.pacebeat.app.domain.model.Track
 import com.pacebeat.app.domain.model.TrackPlaybackPlan
 import java.io.File
+import java.net.URI
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +52,32 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+internal fun resolveArtworkUri(track: Track, extractLocalArtwork: (Track) -> Uri?): Uri? =
+    resolveArtworkUri(track, Uri::parse, Uri::fromFile, extractLocalArtwork)
+
+internal fun <T> resolveArtworkUri(
+    track: Track,
+    parse: (String) -> T,
+    fromFile: (File) -> T,
+    extractLocalArtwork: (Track) -> T?
+): T? {
+    val url = track.thumbnailUrl.orEmpty().trim()
+    when {
+        url.startsWith("https://") || url.startsWith("http://") || url.startsWith("content://") ->
+            return parse(url)
+        url.startsWith("file://") -> {
+            val file = runCatching { File(URI(url)) }.getOrNull()
+            if (file?.isFile == true) return parse(url)
+        }
+        url.startsWith("/") -> {
+            val file = File(url)
+            if (file.isFile) return fromFile(file)
+        }
+    }
+    val audio = track.cachedFilePath?.let { File(it) } ?: return null
+    return if (audio.isFile && audio.canRead()) extractLocalArtwork(track) else null
+}
 
 internal fun PlaybackUiState.atPlaybackHead(schedule: TempoSchedule?): PlaybackUiState {
     val point = schedule?.at(positionMs)
@@ -252,8 +282,16 @@ class PlaybackManager(
                 }
                 val uri = track.cachedFilePath?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
                     ?: Uri.parse(track.sourceUri)
+                val artworkUri = withContext(Dispatchers.IO) {
+                    runCatching { resolveArtworkUri(track, ::extractLocalArtwork) }.getOrNull()
+                }
+                val metadata = MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .setArtworkUri(artworkUri)
+                    .build()
                 val item = MediaItem.Builder().setMediaId(track.id).setUri(uri)
-                    .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).build())
+                    .setMediaMetadata(metadata)
                     .build()
                 val player = connect()
                 ensureActive()
@@ -278,6 +316,18 @@ class PlaybackManager(
                     playbackFailed(error)
                 }
             }
+        }
+    }
+
+    private fun extractLocalArtwork(track: Track): Uri? {
+        val target = artworkFile(app.cacheDir, track.id)
+        if (target.isFile) return Uri.fromFile(target)
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(checkNotNull(track.cachedFilePath))
+            return retriever.cacheArtwork(target)
+        } finally {
+            retriever.release()
         }
     }
 

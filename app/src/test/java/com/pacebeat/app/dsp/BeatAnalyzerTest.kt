@@ -57,6 +57,103 @@ class BeatAnalyzerTest {
     @Test fun steady128() = steady(128)
     @Test fun steady172() = steady(172)
 
+    @Test fun edgeSilenceKeepsTheFullSteadyTimeline() {
+        val result = analyzer.analyzePcm(render(clicks(8000, 32000, 120), 36), rate)
+        assertEquals(36000L, result.durationMs)
+        assertFalse(result.isVariableTempo)
+        assertEquals(120.0, result.detectedBpm, 0.0)
+        assertEquals(listOf(TempoSegment(0, 36000, 120.0)), result.tempoSegments)
+        alignment(clicks(0, 36000, 120), result.beatsMs, 10)
+    }
+
+    @Test fun edgeSilenceShiftsBoundariesWithoutChangingActiveTempoWeights() {
+        val times = clicks(8000, 24000, 120) + clicks(24000, 42000, 150)
+        val result = analyzer.analyzePcm(render(times, 46), rate)
+        assertEquals(46000L, result.durationMs)
+        assertTrue(result.isVariableTempo)
+        assertEquals(150.0, result.detectedBpm, 0.0)
+        assertEquals(2, result.tempoSegments.size)
+        val (a, b) = result.tempoSegments
+        assertEquals(0L, a.startMs)
+        assertEquals(a.endMs, b.startMs)
+        assertEquals(24000.0, b.startMs.toDouble(), 50.0)
+        assertEquals(46000L, b.endMs)
+        assertEquals(120.0, a.bpm, 0.0)
+        assertEquals(150.0, b.bpm, 0.0)
+        alignment(clicks(0, 24000, 120) + clicks(24000, 46000, 150), result.beatsMs, 15)
+    }
+
+    @Test fun tresilloAccentsRespectTheTwoAndFourBeatRecurrence() {
+        val slots = clicks(80, 48000, 420)
+        val accents = slots.filterIndexed { i, _ -> i % 8 in listOf(0, 3, 6) }
+        val result = analyzer.analyzePcm(render(accents, 48), rate)
+        assertFalse(result.isVariableTempo)
+        assertEquals(105.0, result.detectedBpm, 0.0)
+        assertEquals(listOf(TempoSegment(0, 48000, 105.0)), result.tempoSegments)
+    }
+
+    @Test fun straightFourThirdsPulseKeepsItsTempo() = steady(140)
+
+    private fun tones(times: List<Double>, seconds: Int, pulse: (Int, Double) -> Double): FloatArray {
+        val samples = FloatArray(rate * seconds)
+        times.forEachIndexed { i, ms ->
+            val start = (ms * rate / 1000).roundToInt()
+            for (j in 0 until minOf(rate / 8, samples.size - start)) {
+                samples[start + j] = pulse(i, j.toDouble() / rate).toFloat()
+            }
+        }
+        return samples
+    }
+
+    @Test fun bassEighthNotesDoNotOverrideThePresenceBackbeat() {
+        val samples = tones(clicks(100, 36000, 200), 36) { i, t ->
+            val bass = 0.8 * exp(-40 * t) * sin(2 * PI * 95 * t)
+            val snare = if (i % 2 == 0) 0.035 * exp(-200 * t) * sin(2 * PI * 1900 * t) else 0.0
+            bass + snare
+        }
+        val result = analyzer.analyzePcm(samples, rate)
+        assertFalse(result.isVariableTempo)
+        assertEquals(100.0, result.detectedBpm, 0.0)
+        alignment(clicks(100, 36000, 100), result.beatsMs, 15)
+    }
+
+    @Test fun uniformFastBeatsDoNotHitAnIntegerLagCeiling() {
+        for (bpm in listOf(185, 192, 200)) {
+            val times = clicks(100, 32000, bpm)
+            for (hz in listOf(95, 1900)) {
+                val samples = tones(times, 32) { _, t -> 0.8 * exp(-120 * t) * sin(2 * PI * hz * t) }
+                val result = analyzer.analyzePcm(samples, rate)
+                assertEquals("$hz Hz", bpm.toDouble(), result.detectedBpm, 0.0)
+                alignment(times, result.beatsMs, 15)
+            }
+        }
+    }
+
+    @Test fun sameTempoPlateausBridgeThePhaseStepGradually() {
+        val ramp = generateSequence(36000.0) { it + 60000 / (110 + (it - 36000) / 300) }
+            .takeWhile { it < 51000 }.toList()
+        for ((before, after, transition) in listOf(Triple(153, 78, ramp), Triple(365, 65, emptyList()))) {
+            val first = clicks(before, 36000, 160)
+            val last = clicks(51000 + after, 110000, 160)
+            val result = analyzer.analyzePcm(render(first + transition + last, 110), rate)
+            assertFalse(result.isVariableTempo)
+            assertEquals(160.0, result.detectedBpm, 0.0)
+            assertEquals(listOf(TempoSegment(0, 110000, 160.0)), result.tempoSegments)
+            alignment(first, result.beatsMs.filter { it < 36000 }, 5)
+            alignment(last, result.beatsMs.filter { it >= 51000 }, 5)
+            result.beatsMs.zipWithNext().forEach { (a, b) -> assertTrue(abs(b - a - 375) <= 3) }
+        }
+    }
+
+    @Test fun quietIntroAndSmallPhaseJitterKeepOneGrid() {
+        val times = clicks(153, 36000, 160) + clicks(51173, 90000, 160)
+        val samples = render(times, 90) { if (it < 36000) 0.15 else 1.0 }
+        val result = analyzer.analyzePcm(samples, rate)
+        assertFalse(result.isVariableTempo)
+        assertEquals(160.0, result.detectedBpm, 0.0)
+        assertTrue(result.beatsMs.zipWithNext().all { (a, b) -> b - a == 375L })
+    }
+
     @Test fun alternatingAccentsKeepTheFullPulse() {
         val pulse = clicks(173, 40000, 131)
         val samples = render(pulse, 40)

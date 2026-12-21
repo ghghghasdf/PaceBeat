@@ -2,16 +2,23 @@ package com.pacebeat.app.audio
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.audio.AudioProcessingPipeline
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.SettableFuture
+import com.pacebeat.app.data.local.artworkFile
+import com.pacebeat.app.data.local.deleteArtworkIfOrphaned
+import com.pacebeat.app.data.local.localTrackId
 import com.pacebeat.app.domain.bpm.BpmMatcher
 import com.pacebeat.app.domain.contract.BpmMatchCalculator
 import com.pacebeat.app.domain.contract.LibraryStore
@@ -45,7 +52,82 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+@OptIn(UnstableApi::class)
+class ArtworkUriTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    @Test fun restoringReusesCoverAndOnlyOrphanedCoversAreDeleted() = runTest {
+        val id = localTrackId(null)
+        folder.newFolder("artwork")
+        val cover = folder.newFile("artwork/$id.img")
+        val restored = localTrackId(id)
+        assertEquals(cover, artworkFile(folder.root, restored))
+        deleteArtworkIfOrphaned(folder.root, restored) { true }
+        assertTrue(cover.isFile)
+        deleteArtworkIfOrphaned(folder.root, restored) { false }
+        assertFalse(cover.exists())
+    }
+
+    @Test fun missingArtworkCancelsPendingCoverButSameArtworkDoesNot() {
+        val delegate = Proxy.newProxyInstance(
+            BitmapLoader::class.java.classLoader, arrayOf(BitmapLoader::class.java)
+        ) { _, method, args ->
+            check(method.name == "loadBitmapFromMetadata")
+            val metadata = args!![0] as MediaMetadata
+            if (metadata.artworkData == null) null else SettableFuture.create<Bitmap>()
+        } as BitmapLoader
+        val loader = InvalidatingBitmapLoader(delegate)
+        val covered = MediaMetadata.Builder().setArtworkData(byteArrayOf(1), null).build()
+        val first = checkNotNull(loader.loadBitmapFromMetadata(covered))
+        val concurrent = checkNotNull(loader.loadBitmapFromMetadata(covered))
+        assertFalse(first.isDone)
+        assertFalse(concurrent.isDone)
+        val empty = checkNotNull(loader.loadBitmapFromMetadata(MediaMetadata.EMPTY))
+        assertTrue(empty.isDone)
+        assertTrue(runCatching { empty.get() }.isFailure)
+        assertTrue(first.isCancelled)
+        assertTrue(concurrent.isCancelled)
+        val reloaded = checkNotNull(loader.loadBitmapFromMetadata(covered))
+        assertFalse(reloaded.isDone)
+        // Even after a future completes before the switch, missing artwork returns a non-null done future so Media3 clears queued callbacks.
+        (reloaded as SettableFuture<Bitmap>).set(null)
+        val afterComplete = checkNotNull(loader.loadBitmapFromMetadata(MediaMetadata.EMPTY))
+        assertTrue(afterComplete.isDone)
+        assertTrue(runCatching { afterComplete.get() }.isFailure)
+    }
+
+    private val track = Track("id", "song", "artist", TrackSourceType.LOCAL, "song.mp3")
+
+    @Test fun validThumbnailsBypassExtraction() {
+        val file = folder.newFile("cover art.img")
+        val uri = file.toPath().toUri().toString()
+        val audio = folder.newFile("song.mp3")
+        for (url in listOf("https://i.ytimg.com/vi/id/default.jpg", "content://albums/1", uri, file.path)) {
+            val input = track.copy(thumbnailUrl = url, cachedFilePath = audio.path)
+            val result = resolveArtworkUri(input, { it }, { it.toPath().toUri().toString() }) {
+                error("Unexpected extraction")
+            }
+            assertEquals(if (url == file.path) uri else url, result)
+        }
+    }
+
+    @Test fun evictedAndMissingCoversRequireReadableAudioForExtraction() {
+        val audio = folder.newFile("song.mp3")
+        val cover = folder.newFile("cover.img")
+        val uri = cover.toPath().toUri().toString()
+        assertTrue(cover.delete())
+        fun resolve(input: Track) = resolveArtworkUri(input, { it }, { it.path }) { "embedded:${it.id}" }
+        for (url in listOf(uri, cover.path, null, "  ")) {
+            val input = track.copy(thumbnailUrl = url)
+            assertEquals("embedded:id", resolve(input.copy(cachedFilePath = audio.path)))
+            assertEquals(null, resolve(input))
+        }
+    }
+}
 
 @OptIn(UnstableApi::class)
 class MetronomeAudioProcessorTest {

@@ -223,9 +223,10 @@ class BpmMatcher : BpmMatchCalculator {
         }
 
         var segmentIndex = 0
+        val useFixedPhase = track.isVariableTempo && track.disableVariableTempo
         var start = when {
             beats.isEmpty() -> 0.0
-            track.disableVariableTempo -> fixedPhase(track, segments.first().rawBpm)
+            useFixedPhase -> fixedPhase(track, segments.first().rawBpm)
             else -> beats.first().toDouble()
         }
         fun integrateUntil(end: Double) {
@@ -238,7 +239,7 @@ class BpmMatcher : BpmMatchCalculator {
                 if (cut < end) segmentIndex++
             }
         }
-        if (beats.isEmpty() || track.disableVariableTempo) {
+        if (beats.isEmpty() || useFixedPhase) {
             integrateUntil(track.durationMs.toDouble())
             return@buildList
         }
