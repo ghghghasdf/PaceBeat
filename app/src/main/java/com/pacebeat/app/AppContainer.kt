@@ -6,8 +6,10 @@ import com.pacebeat.app.data.db.PaceBeatDatabase
 import com.pacebeat.app.data.local.LocalAudioImporter
 import com.pacebeat.app.data.prefs.SettingsRepository
 import com.pacebeat.app.data.repository.LibraryRepository
+import com.pacebeat.app.data.update.GitHubAppUpdater
 import com.pacebeat.app.data.youtube.YouTubeExtractorService
 import com.pacebeat.app.domain.bpm.BpmMatcher
+import com.pacebeat.app.domain.contract.AppUpdater
 import com.pacebeat.app.domain.contract.AudioFileAnalyzer
 import com.pacebeat.app.domain.contract.BpmMatchCalculator
 import com.pacebeat.app.domain.contract.LibraryStore
@@ -78,12 +80,22 @@ class AppContainer(context: Context) {
         )
     }
 
+    val appUpdater: AppUpdater by lazy {
+        GitHubAppUpdater(
+            context = appContext,
+            client = okHttpClient,
+            appScope = appScope,
+            currentVersionName = BuildConfig.VERSION_NAME
+        )
+    }
+
     val viewModelFactory: PaceBeatViewModel.Factory by lazy {
         PaceBeatViewModel.Factory(
             settingsStore = settingsStore,
             libraryStore = libraryStore,
             playbackController = playbackController,
-            bpmCalculator = bpmCalculator
+            bpmCalculator = bpmCalculator,
+            appUpdater = appUpdater
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.pacebeat.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -43,7 +44,9 @@ data class TrackEntity(
     val preferredMatchMode: SpeedMatchMode?,
     val beatOffsetMs: Int,
     val halfBeatShift: Boolean,
-    val addedAtMs: Long
+    val addedAtMs: Long,
+    @ColumnInfo(defaultValue = "0") val disableVariableTempo: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val analysisVersion: Int = 0
 )
 
 @Entity(
@@ -77,12 +80,12 @@ fun Track.toEntity() = TrackEntity(
     id, title, artist, sourceType, sourceUri, thumbnailUrl, durationMs, cachedFilePath,
     analysisStatus, analysisError, detectedBpm, isVariableTempo, tempoVariancePercent,
     TrackAnalysisCodec.encodeBeats(beatsMs), TrackAnalysisCodec.encodeSegments(tempoSegments),
-    preferredMatchMode, beatOffsetMs, halfBeatShift, addedAtMs
+    preferredMatchMode, beatOffsetMs, halfBeatShift, addedAtMs, disableVariableTempo, analysisVersion
 )
 
 fun TrackEntity.toDomain() = Track(
     id, title, artist, sourceType, sourceUri, thumbnailUrl, durationMs, cachedFilePath,
     analysisStatus, analysisError, detectedBpm, isVariableTempo, tempoVariancePercent,
     TrackAnalysisCodec.decodeBeats(beatsJson), TrackAnalysisCodec.decodeSegments(tempoSegmentsJson),
-    preferredMatchMode, beatOffsetMs, halfBeatShift, addedAtMs
+    preferredMatchMode, beatOffsetMs, halfBeatShift, disableVariableTempo, analysisVersion, addedAtMs
 )

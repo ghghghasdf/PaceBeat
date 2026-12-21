@@ -17,7 +17,8 @@ import kotlin.math.roundToInt
 class MetronomeAudioProcessor : BaseAudioProcessor() {
     private val config = AtomicReference(MetronomeConfig())
     private val requestedAnchorUs = AtomicLong(C.TIME_UNSET)
-    @Volatile private var currentSpeed = 1.0
+    @Volatile private var pendingSpeed = 1.0
+    private var currentSpeed = 1.0
 
     private var pendingAnchorUs = 0L
     private var hasAnchor = false
@@ -38,7 +39,9 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
     }
 
     fun setSpeed(speed: Float) {
-        currentSpeed = speed.toDouble()
+        pendingSpeed = speed.toDouble()
+        // Until flush, Sonic still emits the previous speed's buffered PCM.
+        if (!hasAnchor) currentSpeed = pendingSpeed
     }
 
     fun onAnchorMediaTimeUs(presentationTimeUs: Long) {
@@ -55,6 +58,7 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
     }
 
     override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
+        currentSpeed = pendingSpeed
         if (hasAnchor) {
             // Sonic drains on parameter changes. Its new stream metadata is not a seek.
             anchorUs = currentMediaTimeUs
@@ -67,13 +71,14 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
     internal fun onSeekFlush() {
         requestedAnchorUs.set(C.TIME_UNSET)
         hasAnchor = false
+        currentSpeed = pendingSpeed
         voices.fill(null)
         pendingAnchorUs = 0L
     }
 
     override fun onReset() {
+        pendingSpeed = 1.0
         onSeekFlush()
-        currentSpeed = 1.0
         activeConfig = null
         waves = emptyArray()
         waveRate = 0

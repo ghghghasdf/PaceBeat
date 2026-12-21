@@ -6,6 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import com.pacebeat.app.domain.log.DiagnosticLog
 import java.nio.ByteBuffer
 
 @UnstableApi
@@ -34,6 +35,12 @@ class PaceBeatAudioSink internal constructor(
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         val trackRelativeUs = (presentationTimeUs - outputStreamOffsetUs).coerceAtLeast(0L)
         if (awaitingAnchor) {
+            DiagnosticLog.recordAudioEvent(
+                "Sink",
+                a = trackRelativeUs / 1_000L,
+                b = presentationTimeUs / 1_000L,
+                c = (outputStreamOffsetUs / 1_000L).toDouble()
+            )
             metronome.onAnchorMediaTimeUs(trackRelativeUs)
             awaitingAnchor = false
         }

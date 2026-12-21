@@ -1,6 +1,7 @@
 package com.pacebeat.app.domain.contract
 
 import com.pacebeat.app.domain.model.AccentPattern
+import com.pacebeat.app.domain.model.AppReleaseInfo
 import com.pacebeat.app.domain.model.AppSettings
 import com.pacebeat.app.domain.model.BatchAnalysisProgress
 import com.pacebeat.app.domain.model.BeatAnalysisResult
@@ -14,6 +15,7 @@ import com.pacebeat.app.domain.model.Playlist
 import com.pacebeat.app.domain.model.PlaylistWithTracks
 import com.pacebeat.app.domain.model.SpeedMatchMode
 import com.pacebeat.app.domain.model.Track
+import com.pacebeat.app.domain.model.UpdateUiState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -32,6 +34,14 @@ interface BpmMatchCalculator {
 
     fun computeMatch(
         rawBpm: Double,
+        targetBpm: Int,
+        mode: SpeedMatchMode,
+        pitchLock: Boolean
+    ): BpmMatchComputation
+
+    fun computeMatchWithLockedOctave(
+        rawBpm: Double,
+        anchorBpm: Double,
         targetBpm: Int,
         mode: SpeedMatchMode,
         pitchLock: Boolean
@@ -86,6 +96,7 @@ interface LibraryStore {
     fun cancelBatchAnalysis()
     suspend fun ensureTrackReady(trackId: String): Result<Track>
     suspend fun updateTrackPreferredMode(trackId: String, mode: SpeedMatchMode?)
+    suspend fun updateTrackDisableVariableTempo(trackId: String, disabled: Boolean)
     suspend fun updateTrackBeatAdjustment(
         trackId: String,
         beatOffsetMs: Int,
@@ -116,7 +127,18 @@ interface PlaybackController {
     fun setMetronomeVolume(volume: Float)
     fun shiftHalfBeat()
     fun adjustBeatOffsetMs(deltaMs: Int)
+    fun toggleVariableTempoForCurrentTrack()
     fun resetCurrentTrackAnalysisAdjustments()
     fun previewMetronomeSound(sound: MetronomeSound)
     fun clearError()
+}
+
+interface AppUpdater {
+    val currentVersionName: String
+    val state: StateFlow<UpdateUiState>
+    fun checkForUpdates(silent: Boolean = false)
+    fun downloadAndInstall(release: AppReleaseInfo)
+    fun retryPendingInstall()
+    fun dismissUpdateDialog()
+    fun openUnknownSourcesSettings()
 }

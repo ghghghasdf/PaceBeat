@@ -121,8 +121,22 @@ private fun TargetCard(vm: PaceBeatViewModel, state: PlaybackUiState, track: Tra
                         else "원곡 ${match.rawBpm.roundToInt()} BPM → $mode 매칭 · ${state.currentSpeed.speedLabel()}",
                         Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge
                     )
-                    if (track.isVariableTempo) VariableBadge()
+                    if (track.effectiveVariableTempo) VariableBadge()
                 }
+            }
+            if (track.isVariableTempo) {
+                val auto = !track.disableVariableTempo
+                FilterChip(
+                    selected = auto,
+                    onClick = vm::toggleVariableTempoForCurrentTrack,
+                    label = { Text(if (auto) "변박 자동조정 ON" else "고정 BPM 사용 중") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = colors.primaryContainer,
+                        labelColor = colors.onPrimaryContainer,
+                        selectedContainerColor = colors.tertiary,
+                        selectedLabelColor = colors.onTertiary
+                    )
+                )
             }
         }
     }

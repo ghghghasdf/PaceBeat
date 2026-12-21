@@ -57,6 +57,28 @@ class BpmMatcherTest {
         assertEquals(slow.speed, slow.pitch, 0f)
     }
 
+    @Test fun lockedOctaveKeepsSpeedNearUnityAcrossBoundaries() {
+        for ((anchor, before, after) in listOf(Triple(180.0, 179.0, 181.0), Triple(90.0, 89.8, 90.5))) {
+            for (raw in listOf(before, after)) {
+                val match = matcher.computeMatchWithLockedOctave(raw, anchor, 180, MATCH_180, false)
+                assertEquals((anchor / raw).toFloat(), match.speed, 0.00001f)
+                assertEquals(match.speed, match.pitch, 0f)
+            }
+        }
+    }
+
+    @Test fun disabledVariableTempoKeepsFirstPhaseAndFixedSpeed() {
+        val fixed = track.copy(isVariableTempo = true, disableVariableTempo = true,
+            beatsMs = listOf(75, 475, 875, 1175),
+            tempoSegments = listOf(TempoSegment(0, 875, 150.0), TempoSegment(875, 1500, 200.0)))
+        for (position in listOf(0L, 1000L)) {
+            assertEquals(120.0, matcher.bpmAtPosition(fixed, position), 0.0)
+            assertEquals(1.5f, matcher.computeMatchForTrack(fixed, 180, FAST_FIRST, true, position).speed, 0f)
+        }
+        assertEquals(listOf(75000L, 575000L, 1075000L),
+            matcher.buildMetronomeTicks(fixed, 180, MATCH_180).map { it.mediaTimeUs })
+    }
+
     @Test fun choosesLocalTempoAndRespectsOverride() {
         val variable = track.copy(isVariableTempo = true, preferredMatchMode = MATCH_90,
             tempoSegments = listOf(TempoSegment(0, 500, 95.0), TempoSegment(500, 1500, 150.0)))
@@ -93,17 +115,19 @@ class BpmMatcherTest {
         assertEquals(listOf(2, 4), ticks.filter { it.isPrimaryBeat }.map { it.tickIndex })
     }
 
-    @Test fun carriesHalfNormalizedBeatAcrossOddDecimationBoundary() {
+    @Test fun keepsDecimationAcrossOddBeatBoundary() {
         val variable = track.copy(
+            detectedBpm = 190.0,
             durationMs = 2100, isVariableTempo = true, beatsMs = listOf(0, 300, 600, 900, 1300, 1700),
             tempoSegments = listOf(TempoSegment(0, 900, 200.0), TempoSegment(900, 2100, 150.0))
         )
         val fast = matcher.buildMetronomeTicks(variable, 180, MATCH_180)
         val slow = matcher.buildMetronomeTicks(variable, 180, MATCH_90)
-        assertEquals(listOf(0L, 600L, 1100L, 1500L, 1900L), fast.map { it.mediaTimeUs / 1000 })
-        assertEquals(listOf(0L, 300L, 600L, 900L, 1100L, 1300L, 1500L, 1700L, 1900L),
+        assertEquals(listOf(0L, 600L, 1300L), fast.map { it.mediaTimeUs / 1000 })
+        assertEquals(listOf(0L, 300L, 600L, 900L, 1300L, 1700L),
             slow.map { it.mediaTimeUs / 1000 })
         assertEquals(fast.map { it.mediaTimeUs }, slow.filter { it.isPrimaryBeat }.map { it.mediaTimeUs })
+        checkCadence(variable, 900)
     }
 
     @Test fun subdividesSlowSongsAndDecimatesFastSongs() {
@@ -114,6 +138,18 @@ class BpmMatcherTest {
         assertEquals(ticks, matcher.buildMetronomeTicks(fast, 180, MATCH_180))
         val speed = matcher.computeMatch(60.0, 180, MATCH_180, true).speed
         assertEquals(333333.33, ticks[1].mediaTimeUs / speed.toDouble(), 0.01)
+    }
+
+    @Test fun measuredBeatsReanchorAfterBridgePhaseJump() {
+        val beats = listOf(0L, 400L, 800L, 1320L, 1720L, 2033L, 2345L, 2658L)
+        val variable = track.copy(
+            durationMs = 2970, detectedBpm = 168.0, isVariableTempo = true, beatsMs = beats,
+            tempoSegments = listOf(TempoSegment(0, 1720, 150.0), TempoSegment(1720, 2970, 192.0))
+        )
+        val fast = matcher.buildMetronomeTicks(variable, 180, MATCH_180)
+        val slow = matcher.buildMetronomeTicks(variable, 180, MATCH_90)
+        assertEquals(beats.map { it * 1000 }, fast.map { it.mediaTimeUs })
+        assertEquals(fast.map { it.mediaTimeUs }, slow.filter { it.isPrimaryBeat }.map { it.mediaTimeUs })
     }
 
     @Test fun midIntervalSegmentBoundaryPreservesSteadyPlayoutCadence() {
@@ -128,15 +164,20 @@ class BpmMatcherTest {
                 TempoSegment(boundary, 17000, 192.0)
             )
         )
+        checkCadence(variable, boundary)
+    }
+
+    private fun checkCadence(variable: Track, boundary: Long) {
         val ticks = matcher.buildMetronomeTicks(variable, 180, MATCH_180)
-        val speedA = matcher.computeMatch(150.0, 180, MATCH_180, true).speed.toDouble()
-        val speedB = matcher.computeMatch(192.0, 180, MATCH_180, true).speed.toDouble()
+        val speedA = matcher.computeMatchForTrack(variable, 180, FAST_FIRST, true, 0).speed.toDouble()
+        val speedB = matcher.computeMatchForTrack(variable, 180, FAST_FIRST, true, boundary).speed.toDouble()
+        org.junit.Assert.assertTrue(ticks.first().mediaTimeUs < boundary * 1000 && ticks.last().mediaTimeUs > boundary * 1000)
         fun playoutMs(ms: Double) =
             if (ms <= boundary) ms / speedA else boundary / speedA + (ms - boundary) / speedB
         val intervals = ticks.map { it.mediaTimeUs / 1000.0 }
             .zipWithNext { t0, t1 -> playoutMs(t1) - playoutMs(t0) }
         intervals.forEach { dt ->
-            assertEquals("playout interval across mid-interval cut", 333.33, dt, 2.0)
+            assertEquals("playout interval across segment boundary", 1000.0 / 3, dt, 0.002)
         }
     }
 }

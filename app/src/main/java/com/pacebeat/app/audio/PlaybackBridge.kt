@@ -13,10 +13,13 @@ import kotlinx.coroutines.flow.asStateFlow
 
 internal class TempoSchedule(
     segments: List<TempoSegment>,
+    anchorBpm: Double,
     targetBpm: Int,
     mode: SpeedMatchMode,
     val pitchLock: Boolean,
-    computeMatch: (Double, Int, SpeedMatchMode, Boolean) -> BpmMatchComputation
+    computeLockedMatch: (
+        rawBpm: Double, anchorBpm: Double, targetBpm: Int, mode: SpeedMatchMode, pitchLock: Boolean
+    ) -> BpmMatchComputation
 ) {
     class Point(
         val schedule: TempoSchedule,
@@ -27,7 +30,7 @@ internal class TempoSchedule(
 
     // Resolve the calculator on the control thread, never in the PCM hot path.
     private val points = segments.map {
-        val match = computeMatch(it.bpm, targetBpm, mode, pitchLock)
+        val match = computeLockedMatch(it.bpm, anchorBpm, targetBpm, mode, pitchLock)
         Point(this, it.startMs, it.bpm, PlaybackParameters(match.speed, match.pitch))
     }
 

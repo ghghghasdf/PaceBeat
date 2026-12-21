@@ -6,6 +6,7 @@ import androidx.media3.common.audio.AudioProcessorChain
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
+import com.pacebeat.app.domain.log.DiagnosticLog
 
 @UnstableApi
 class PaceBeatAudioProcessorChain(
@@ -19,11 +20,25 @@ class PaceBeatAudioProcessorChain(
     internal fun scheduleTempo(trackRelativeUs: Long, sink: AudioSink) {
         val point = PlaybackBridge.tempoSchedule?.at(trackRelativeUs / 1_000L) ?: return
         // Only DefaultAudioSink can drain the previous Sonic output before changing its speed.
-        if (sink.playbackParameters != point.parameters) sink.playbackParameters = point.parameters
+        if (sink.playbackParameters != point.parameters) {
+            DiagnosticLog.recordAudioEvent(
+                "Tempo",
+                a = trackRelativeUs / 1_000L,
+                b = point.startMs,
+                c = point.bpm,
+                d = point.parameters.speed.toDouble()
+            )
+            sink.playbackParameters = point.parameters
+        }
         PlaybackBridge.publishTempo(point)
     }
 
     override fun applyPlaybackParameters(params: PlaybackParameters): PlaybackParameters {
+        DiagnosticLog.recordAudioEvent(
+            "Audio",
+            c = params.speed.toDouble(),
+            d = params.pitch.toDouble()
+        )
         sonicAudioProcessor.setSpeed(params.speed)
         sonicAudioProcessor.setPitch(params.pitch)
         metronomeAudioProcessor.setSpeed(params.speed)

@@ -42,6 +42,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+const val CURRENT_ANALYSIS_VERSION = 2
+
 class LibraryRepository(
     context: Context,
     private val dao: PaceBeatDao,
@@ -224,7 +226,7 @@ class LibraryRepository(
     override suspend fun ensureTrackReady(trackId: String) = prepare(trackId) { _, _ -> }
 
     private fun needsReanalysis(track: Track, file: File?): Boolean {
-        if (!track.isAnalyzed) return true
+        if (!track.isAnalyzed || track.analysisVersion < CURRENT_ANALYSIS_VERSION) return true
         val analyzedEnd = maxOf(
             track.tempoSegments.lastOrNull()?.endMs ?: 0L,
             track.beatsMs.lastOrNull() ?: 0L
@@ -283,7 +285,8 @@ class LibraryRepository(
                     dao.updateAnalysis(
                         id, analysis.detectedBpm, analysis.isVariableTempo, analysis.tempoVariancePercent,
                         TrackAnalysisCodec.encodeBeats(analysis.beatsMs),
-                        TrackAnalysisCodec.encodeSegments(analysis.tempoSegments), analysis.durationMs
+                        TrackAnalysisCodec.encodeSegments(analysis.tempoSegments), analysis.durationMs,
+                        CURRENT_ANALYSIS_VERSION
                     )
                 }
                 checkNotNull(getTrackById(id))
@@ -302,6 +305,9 @@ class LibraryRepository(
 
     override suspend fun updateTrackPreferredMode(trackId: String, mode: SpeedMatchMode?) =
         dao.updatePreferredMode(trackId, mode)
+
+    override suspend fun updateTrackDisableVariableTempo(trackId: String, disabled: Boolean) =
+        dao.updateDisableVariableTempo(trackId, disabled)
 
     override suspend fun updateTrackBeatAdjustment(trackId: String, beatOffsetMs: Int, halfBeatShift: Boolean) =
         dao.updateBeatAdjustment(trackId, beatOffsetMs, halfBeatShift)

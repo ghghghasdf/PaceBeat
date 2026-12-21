@@ -66,11 +66,11 @@ interface PaceBeatDao {
     @Query("""
         UPDATE tracks SET analysisStatus = 'READY', analysisError = NULL, detectedBpm = :bpm,
         isVariableTempo = :variable, tempoVariancePercent = :variance, beatsJson = :beats,
-        tempoSegmentsJson = :segments, durationMs = :duration WHERE id = :id
+        tempoSegmentsJson = :segments, durationMs = :duration, analysisVersion = :analysisVersion WHERE id = :id
     """)
     suspend fun updateAnalysis(
         id: String, bpm: Double, variable: Boolean, variance: Double,
-        beats: String, segments: String, duration: Long
+        beats: String, segments: String, duration: Long, analysisVersion: Int
     )
 
     @Query("UPDATE tracks SET preferredMatchMode = :mode WHERE id = :id")
@@ -79,8 +79,14 @@ interface PaceBeatDao {
     @Query("UPDATE tracks SET beatOffsetMs = :offset, halfBeatShift = :shift WHERE id = :id")
     suspend fun updateBeatAdjustment(id: String, offset: Int, shift: Boolean)
 
-    @Query("UPDATE tracks SET preferredMatchMode = NULL, beatOffsetMs = 0, halfBeatShift = 0 WHERE id = :id")
-    suspend fun resetAdjustments(id: String)
+    @Query("UPDATE tracks SET disableVariableTempo = :disabled WHERE id = :trackId")
+    suspend fun updateDisableVariableTempo(trackId: String, disabled: Boolean)
+
+    @Query("""
+        UPDATE tracks SET preferredMatchMode = NULL, beatOffsetMs = 0, halfBeatShift = 0,
+        disableVariableTempo = 0 WHERE id = :trackId
+    """)
+    suspend fun resetAdjustments(trackId: String)
 
     @Query("DELETE FROM playlists WHERE id = :id")
     suspend fun deletePlaylist(id: String)

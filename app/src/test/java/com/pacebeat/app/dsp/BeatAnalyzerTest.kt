@@ -55,6 +55,22 @@ class BeatAnalyzerTest {
     @Test fun steady128() = steady(128)
     @Test fun steady172() = steady(172)
 
+    @Test fun steadyThroughSilentBridgeAndDoubleTimeHats() {
+        val times = clicks(173, 40000, 128)
+        val samples = render(times.filterNot { it in 10000.0..16000.0 }, 40)
+        for (ms in clicks(173, 30000, 256).filter { it >= 22000 }) {
+            val start = (ms * rate / 1000).roundToInt()
+            for (i in 0 until rate / 20) {
+                val t = i.toDouble() / rate
+                samples[start + i] += (0.35 * exp(-160 * t) * sin(2 * PI * 6700 * t)).toFloat()
+            }
+        }
+        val result = analyzer.analyzePcm(samples, rate)
+        assertFalse(result.isVariableTempo)
+        assertEquals(128.0, result.detectedBpm, 0.5)
+        alignment(times, result.beatsMs, 15)
+    }
+
     @Test fun exactOctaveBoundariesPlayAtOriginalSpeed() {
         for (bpm in listOf(90, 180)) {
             val result = analyzer.analyzePcm(render(clicks(0, 20000, bpm), 20), rate)
@@ -73,6 +89,21 @@ class BeatAnalyzerTest {
             assertEquals(1, result.tempoSegments.size)
             val intervals = result.beatsMs.zipWithNext { a, b -> b - a }
             assertTrue(intervals.max() - intervals.min() <= 1)
+        }
+    }
+
+    @Test fun halfTimeEstimatesStayInTheGlobalOctave() {
+        val first = clicks(0, 30000, 120)
+        val second = generateSequence(30000.0) { it + 60000.0 / 63.4 }.takeWhile { it < 60000 }.toList()
+        val result = analyzer.analyzePcm(render(first + second, 60), rate)
+        assertTrue(result.isVariableTempo)
+        assertEquals(120.0, result.tempoSegments.first().bpm, 0.5)
+        assertEquals(126.8, result.tempoSegments.last().bpm, 0.5)
+        for (segment in result.tempoSegments) {
+            val match = BpmMatcher().computeMatchWithLockedOctave(
+                segment.bpm, result.detectedBpm, 180, SpeedMatchMode.MATCH_180, true
+            )
+            assertTrue("speed ${match.speed}", match.speed in 1.4f..1.51f)
         }
     }
 
@@ -113,8 +144,11 @@ class BeatAnalyzerTest {
         )
         val matcher = BpmMatcher()
         val ticks = matcher.buildMetronomeTicks(track, 180, SpeedMatchMode.MATCH_180)
-        val speedA = matcher.computeMatch(a.bpm, 180, SpeedMatchMode.MATCH_180, true).speed.toDouble()
-        val speedB = matcher.computeMatch(b.bpm, 180, SpeedMatchMode.MATCH_180, true).speed.toDouble()
+        fun speed(bpm: Double) = matcher.computeMatchWithLockedOctave(
+            bpm, result.detectedBpm, 180, SpeedMatchMode.MATCH_180, true
+        ).speed.toDouble()
+        val speedA = speed(a.bpm)
+        val speedB = speed(b.bpm)
         fun playoutMs(ms: Double): Double =
             if (ms <= b.startMs) ms / speedA else b.startMs / speedA + (ms - b.startMs) / speedB
         val nearTransition = ticks.map { it.mediaTimeUs / 1000.0 }

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.pacebeat.app.domain.contract.*
+import com.pacebeat.app.domain.log.DiagnosticLog
 import com.pacebeat.app.domain.model.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -17,14 +18,17 @@ class PaceBeatViewModel(
     private val settingsStore: SettingsStore,
     private val libraryStore: LibraryStore,
     playbackController: PlaybackController,
-    private val bpmCalculator: BpmMatchCalculator
+    private val bpmCalculator: BpmMatchCalculator,
+    private val appUpdater: AppUpdater
 ) : ViewModel(), PlaybackController by playbackController {
     val settings = settingsStore.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
     val playlistsWithTracks = libraryStore.playlistsWithTracks
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
-    val allTracks = libraryStore.allTracks.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+    val allTracks = libraryStore.allTracks.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val batchProgress = libraryStore.batchProgress
     val playbackState = playbackController.state
+    val updateState = appUpdater.state
+    val currentVersionName = appUpdater.currentVersionName
 
     private val cacheBytes = MutableStateFlow(0L)
     val cacheSizeBytes = cacheBytes.asStateFlow()
@@ -36,6 +40,7 @@ class PaceBeatViewModel(
     private val cacheRefresh = Mutex()
 
     init {
+        appUpdater.checkForUpdates(silent = true)
         batchProgress
             .distinctUntilChangedBy { it.completedTracks to it.isRunning }
             .onEach { refreshCacheSize() }
@@ -60,6 +65,20 @@ class PaceBeatViewModel(
     }
 
     fun consumeMessage() { message.value = null }
+    fun notifyMessage(text: String) { message.value = text }
+
+    fun buildDiagnosticReport(): String = DiagnosticLog.exportReport(
+        appVersion = currentVersionName,
+        settings = settings.value,
+        playback = playbackState.value,
+        allTracks = allTracks.value
+    )
+
+    fun checkForUpdates() = appUpdater.checkForUpdates()
+    fun downloadAndInstallUpdate(release: AppReleaseInfo) = appUpdater.downloadAndInstall(release)
+    fun retryPendingInstall() = appUpdater.retryPendingInstall()
+    fun dismissUpdateDialog() = appUpdater.dismissUpdateDialog()
+    fun openUnknownSourcesSettings() = appUpdater.openUnknownSourcesSettings()
 
     fun importYouTubeUrl(url: String, onSuccess: () -> Unit = {}) {
         if (url.isBlank() || !importing.compareAndSet(false, true)) return
@@ -135,21 +154,25 @@ class PaceBeatViewModel(
 
     fun displayMatch(state: PlaybackUiState): BpmMatchComputation? {
         val track = state.currentTrack ?: return null
-        if (track.detectedBpm == null) return null
+        val anchor = track.detectedBpm ?: return null
+        if (!track.effectiveVariableTempo) {
+            return bpmCalculator.computeMatch(anchor, state.targetBpm, state.activeMode, state.pitchLock)
+        }
         val bpm = state.activeSegmentBpm ?: bpmCalculator.bpmAtPosition(track, state.positionMs)
-        return bpmCalculator.computeMatch(bpm, state.targetBpm, state.activeMode, state.pitchLock)
+        return bpmCalculator.computeMatchWithLockedOctave(bpm, anchor, state.targetBpm, state.activeMode, state.pitchLock)
     }
 
     class Factory(
         private val settingsStore: SettingsStore,
         private val libraryStore: LibraryStore,
         private val playbackController: PlaybackController,
-        private val bpmCalculator: BpmMatchCalculator
+        private val bpmCalculator: BpmMatchCalculator,
+        private val appUpdater: AppUpdater
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(PaceBeatViewModel::class.java))
-            return PaceBeatViewModel(settingsStore, libraryStore, playbackController, bpmCalculator) as T
+            return PaceBeatViewModel(settingsStore, libraryStore, playbackController, bpmCalculator, appUpdater) as T
         }
     }
 }

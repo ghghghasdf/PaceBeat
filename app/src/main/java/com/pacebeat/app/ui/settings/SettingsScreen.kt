@@ -1,5 +1,7 @@
 package com.pacebeat.app.ui.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -11,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -80,9 +83,81 @@ fun SettingsScreen(viewModel: PaceBeatViewModel) {
                 }
             }
         }
+        UpdateCard(viewModel)
+        DiagnosticCard(viewModel)
     }
     if (confirm) ConfirmRemoval("오디오 캐시 전체 비우기", "오프라인 오디오 캐시를 모두 삭제할까요?",
         "전체 비우기", { confirm = false }, viewModel::clearCache)
+}
+
+@Composable
+private fun UpdateCard(viewModel: PaceBeatViewModel) {
+    val update by viewModel.updateState.collectAsStateWithLifecycle()
+    val colors = MaterialTheme.colorScheme
+    Card {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("앱 업데이트", style = MaterialTheme.typography.titleMedium)
+            Text("현재 버전 v${viewModel.currentVersionName}", color = colors.secondary)
+            val action = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            when (val state = update) {
+                UpdateUiState.Checking -> Text("업데이트 확인 중...")
+                is UpdateUiState.Available -> {
+                    Text("새 버전 ${state.release.versionTag} 사용 가능")
+                    Button({ viewModel.downloadAndInstallUpdate(state.release) }, action) { Text("지금 업데이트") }
+                }
+                is UpdateUiState.Downloading -> {
+                    Text("다운로드 중 ${(state.progress * 100).toInt()}%")
+                    LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
+                }
+                is UpdateUiState.PermissionRequired -> {
+                    Text("알 수 없는 앱 설치 권한 허용 후 설치를 진행해 주세요")
+                    Button(viewModel::openUnknownSourcesSettings, action) { Text("권한 설정 열기") }
+                    OutlinedButton(viewModel::retryPendingInstall, action) { Text("설치 진행") }
+                    TextButton(viewModel::checkForUpdates, action) { Text("다시 확인") }
+                }
+                is UpdateUiState.ReadyToInstall -> {
+                    Text("다운로드 완료 · 설치 화면이 열리지 않으면 다시 눌러 주세요")
+                    Button(viewModel::retryPendingInstall, action) { Text("설치 다시 열기") }
+                    OutlinedButton(viewModel::checkForUpdates, action) { Text("다시 확인") }
+                }
+                UpdateUiState.Idle, is UpdateUiState.UpToDate, is UpdateUiState.Error -> {
+                    when (state) {
+                        is UpdateUiState.Error -> Text(state.message, color = colors.tertiary)
+                        is UpdateUiState.UpToDate -> Text("최신 버전을 사용 중입니다")
+                        else -> Text("GitHub에서 새 버전을 확인할 수 있습니다")
+                    }
+                    OutlinedButton(viewModel::checkForUpdates, action) { Text("업데이트 확인") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticCard(viewModel: PaceBeatViewModel) {
+    val context = LocalContext.current
+    Card {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("문제 진단 로그", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "박자 분석 결과와 최근 재생 기록을 복사해 원인 분석에 활용할 수 있습니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = {
+                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                    clipboard?.setPrimaryClip(
+                        ClipData.newPlainText("PaceBeat 진단 로그", viewModel.buildDiagnosticReport())
+                    )
+                    viewModel.notifyMessage("진단 로그를 클립보드에 복사했습니다")
+                },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            ) {
+                Text("진단 로그 복사")
+            }
+        }
+    }
 }
 
 @Composable

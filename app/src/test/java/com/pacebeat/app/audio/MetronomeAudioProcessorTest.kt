@@ -10,12 +10,12 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import com.google.common.collect.ImmutableList
+import com.pacebeat.app.domain.bpm.BpmMatcher
 import com.pacebeat.app.domain.contract.BpmMatchCalculator
 import com.pacebeat.app.domain.contract.LibraryStore
 import com.pacebeat.app.domain.contract.SettingsStore
 import com.pacebeat.app.domain.model.AccentPattern
 import com.pacebeat.app.domain.model.AppSettings
-import com.pacebeat.app.domain.model.BpmMatchComputation
 import com.pacebeat.app.domain.model.MetronomeConfig
 import com.pacebeat.app.domain.model.MetronomeSound
 import com.pacebeat.app.domain.model.MetronomeTick
@@ -104,10 +104,26 @@ class MetronomeAudioProcessorTest {
 
     @Test
     fun drainingSonicAt750msPreservesTheNextBeatAtFrame8000() {
+        assertSpeedTransition(1f, 1.5f, drainBeat = 35_760, nextBeat = 8_000)
+    }
+
+    @Test
+    fun returningToNormalSpeedDrainsSonicBeforeSwitchingToBypass() {
+        assertSpeedTransition(1.5f, 1f, drainBeat = 23_840, nextBeat = 12_000)
+    }
+
+    @Test
+    fun switchingBetweenActiveSonicSpeedsKeepsTheOldClockThroughDrain() {
+        assertSpeedTransition(1.2f, 1.5f, drainBeat = 29_800, nextBeat = 8_000)
+    }
+
+    private fun assertSpeedTransition(from: Float, to: Float, drainBeat: Int, nextBeat: Int) {
         val chain = PaceBeatAudioProcessorChain()
+        // Place ticks inside the expected frames, away from the rounding edge of 1.2f.
         chain.metronomeAudioProcessor.updateConfig(config.copy(ticks = listOf(
-            MetronomeTick(0, true, 0), MetronomeTick(1_000_000, true, 1)
+            MetronomeTick(745_010, true, 0), MetronomeTick(1_000_010, true, 1)
         )))
+        chain.applyPlaybackParameters(PlaybackParameters(from, 1f))
         val pipeline = AudioProcessingPipeline(ImmutableList.copyOf(chain.audioProcessors))
         pipeline.configure(AudioProcessor.AudioFormat(48_000, 1, C.ENCODING_PCM_16BIT))
         pipeline.flush(AudioProcessor.StreamMetadata.DEFAULT)
@@ -115,31 +131,41 @@ class MetronomeAudioProcessorTest {
         val input = ByteBuffer.allocateDirect(36_000 * 2).order(ByteOrder.nativeOrder())
         pipeline.queueInput(input)
         assertFalse(input.hasRemaining())
-        pipeline.queueEndOfStream()
         val before = pipeline.output
-        assertEquals(36_000 * 2, before.remaining())
-        before.position(before.limit())
-        assertTrue(pipeline.isEnded)
+        val rendered = ShortArray(before.remaining() / 2) { before.short }
 
-        chain.applyPlaybackParameters(PlaybackParameters(1.5f, 1f))
+        chain.applyPlaybackParameters(PlaybackParameters(to, 1f))
+        pipeline.queueEndOfStream()
+        val tail = pipeline.output
+        val drained = ShortArray(tail.remaining() / 2) { tail.short }
+        assertTrue(pipeline.isEnded)
+        if (from != 1f) assertTrue(rendered.size <= drainBeat)
+        assertEquals(drainBeat, (rendered + drained).indexOfFirst { it != 0.toShort() })
+
         pipeline.flush(AudioProcessor.StreamMetadata(0L))
         input.rewind()
         pipeline.queueInput(input)
         val after = pipeline.output
-        assertTrue(after.remaining() > 8_000 * 2)
-        val start = (0 until after.remaining() / 2).indexOfFirst { after.getShort(it * 2) != 0.toShort() }
-        assertEquals(8_000, start)
+        assertEquals(0.toShort(), after.getShort((nextBeat - 1) * 2))
+        assertTrue(after.getShort(nextBeat * 2) != 0.toShort())
+    }
+
+    @Test
+    fun scheduleKeepsTheTrackOctaveAcrossTheTargetBpm() {
+        val schedule = TempoSchedule(
+            listOf(TempoSegment(0, 1_000, 179.0), TempoSegment(1_000, 2_000, 181.0)),
+            180.0, 180, SpeedMatchMode.MATCH_180, true, BpmMatcher()::computeMatchWithLockedOctave
+        )
+        assertEquals(180f / 179f, schedule.at(999).parameters.speed, 0f)
+        assertEquals(180f / 181f, schedule.at(1_000).parameters.speed, 0f)
     }
 
     @Test
     fun variableTempoAppliesBeforeTheFirstBufferAtTheTrackRelativeBoundary() {
         val schedule = TempoSchedule(
             listOf(TempoSegment(0, 1_000, 120.0), TempoSegment(1_000, 2_000, 150.0)),
-            180, SpeedMatchMode.MATCH_180, false
-        ) { bpm, target, mode, locked ->
-            val speed = (target / bpm).toFloat()
-            BpmMatchComputation(bpm, bpm, 0, mode, speed, if (locked) 1f else speed, target)
-        }
+            120.0, 180, SpeedMatchMode.MATCH_180, false, BpmMatcher()::computeMatchWithLockedOctave
+        )
         val chain = PaceBeatAudioProcessorChain()
         val changes = mutableListOf<PlaybackParameters>()
         val atInput = mutableListOf<PlaybackParameters>()

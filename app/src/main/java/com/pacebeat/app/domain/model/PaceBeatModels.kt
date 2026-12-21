@@ -89,6 +89,10 @@ data class Track(
     val beatOffsetMs: Int = 0,
     /** Per-track half-beat (+1/2) shift toggle */
     val halfBeatShift: Boolean = false,
+    /** When true, ignore variable-tempo segments and keep a single fixed BPM */
+    val disableVariableTempo: Boolean = false,
+    /** Analyzer algorithm revision used to compute stored beats/segments */
+    val analysisVersion: Int = 0,
     val addedAtMs: Long = 0L
 ) {
     val isCached: Boolean
@@ -96,6 +100,9 @@ data class Track(
 
     val isAnalyzed: Boolean
         get() = analysisStatus == AnalysisStatus.READY && detectedBpm != null
+
+    val effectiveVariableTempo: Boolean
+        get() = isVariableTempo && !disableVariableTempo && tempoSegments.size >= 2
 }
 
 data class Playlist(
@@ -186,3 +193,23 @@ data class PlaybackUiState(
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val errorMessage: String? = null
 )
+
+data class AppReleaseInfo(
+    val versionTag: String,
+    val title: String,
+    val releaseNotes: String,
+    val apkDownloadUrl: String,
+    val apkSizeBytes: Long,
+    val htmlUrl: String
+)
+
+sealed interface UpdateUiState {
+    data object Idle : UpdateUiState
+    data object Checking : UpdateUiState
+    data class UpToDate(val currentVersion: String) : UpdateUiState
+    data class Available(val release: AppReleaseInfo, val dismissed: Boolean = false) : UpdateUiState
+    data class Downloading(val release: AppReleaseInfo, val progress: Float) : UpdateUiState
+    data class ReadyToInstall(val release: AppReleaseInfo, val apkFilePath: String) : UpdateUiState
+    data class PermissionRequired(val release: AppReleaseInfo, val apkFilePath: String) : UpdateUiState
+    data class Error(val message: String) : UpdateUiState
+}

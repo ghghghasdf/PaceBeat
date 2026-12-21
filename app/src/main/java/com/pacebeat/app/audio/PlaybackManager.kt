@@ -19,6 +19,7 @@ import com.pacebeat.app.domain.contract.BpmMatchCalculator
 import com.pacebeat.app.domain.contract.LibraryStore
 import com.pacebeat.app.domain.contract.PlaybackController
 import com.pacebeat.app.domain.contract.SettingsStore
+import com.pacebeat.app.domain.log.DiagnosticLog
 import com.pacebeat.app.domain.model.AppSettings
 import com.pacebeat.app.domain.model.MetronomeConfig
 import com.pacebeat.app.domain.model.MetronomeSound
@@ -321,17 +322,31 @@ class PlaybackManager(
                 it, settings.targetBpm, settings.defaultSpeedStrategy, ui.pitchLock
             )
         }
-        val rebuild = track !== gridTrack || ui.targetBpm != settings.targetBpm || ui.activeMode != match?.mode
+        val rebuild = track?.disableVariableTempo != gridTrack?.disableVariableTempo ||
+            track !== gridTrack || ui.targetBpm != settings.targetBpm || ui.activeMode != match?.mode
         if (rebuild) {
             gridTrack = track
             ticks = if (track != null && match != null) {
                 bpmCalculator.buildMetronomeTicks(track, settings.targetBpm, match.mode)
             } else emptyList()
+            if (track != null && match != null) {
+                DiagnosticLog.record(
+                    "Player",
+                    "grid title=${track.title} bpm=${track.detectedBpm} target=${settings.targetBpm} " +
+                        "mode=${match.mode} speed=${match.speed} var=${track.effectiveVariableTempo} " +
+                        "offset=${track.beatOffsetMs}ms half=${track.halfBeatShift} ticks=${ticks.size}"
+                )
+            }
         }
-        val schedule = if (track?.isVariableTempo == true && track.tempoSegments.isNotEmpty() && match != null) {
+        val schedule = if (track?.effectiveVariableTempo == true && match != null) {
             PlaybackBridge.tempoSchedule?.takeIf { !rebuild && it.pitchLock == ui.pitchLock }
                 ?: TempoSchedule(
-                    track.tempoSegments, settings.targetBpm, match.mode, ui.pitchLock, bpmCalculator::computeMatch
+                    segments = track.tempoSegments,
+                    anchorBpm = track.detectedBpm ?: settings.targetBpm.toDouble(),
+                    targetBpm = settings.targetBpm,
+                    mode = match.mode,
+                    pitchLock = ui.pitchLock,
+                    computeLockedMatch = bpmCalculator::computeMatchWithLockedOctave
                 )
         } else null
         PlaybackBridge.setTempoSchedule(schedule)
@@ -455,6 +470,10 @@ class PlaybackManager(
 
     override fun adjustBeatOffsetMs(deltaMs: Int) = editTrack {
         updateTrackBeatAdjustment(it.id, it.beatOffsetMs + deltaMs, it.halfBeatShift)
+    }
+
+    override fun toggleVariableTempoForCurrentTrack() = editTrack {
+        updateTrackDisableVariableTempo(it.id, !it.disableVariableTempo)
     }
 
     override fun resetCurrentTrackAnalysisAdjustments() = editTrack { resetTrackToOriginalAnalysis(it.id) }
