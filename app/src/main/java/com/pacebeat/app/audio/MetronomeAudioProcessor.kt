@@ -25,6 +25,7 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
     private var anchorUs = 0.0
     private var elapsedMediaFrames = 0.0
     private var currentMediaTimeUs = 0.0
+    private var drainedDurationUs: Double? = null
     private var activeConfig: MetronomeConfig? = null
     private var nextTick = 0
     private var waveRate = 0
@@ -35,7 +36,9 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
     private var nextVoice = 0
 
     fun updateConfig(value: MetronomeConfig) {
-        config.set(value.copy(ticks = value.ticks.toList()))
+        val previous = config.get()
+        val ticks = if (previous.ticks == value.ticks) previous.ticks else value.ticks.toList()
+        config.set(value.copy(ticks = ticks))
     }
 
     fun setSpeed(speed: Float) {
@@ -46,6 +49,11 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
 
     fun onAnchorMediaTimeUs(presentationTimeUs: Long) {
         requestedAnchorUs.set(presentationTimeUs.coerceAtLeast(0L))
+    }
+
+    internal fun onSonicDrain(inputBytes: Long) {
+        val format = inputAudioFormat
+        drainedDurationUs = inputBytes / format.bytesPerFrame * 1_000_000.0 / format.sampleRate
     }
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
@@ -60,17 +68,20 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
     override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
         currentSpeed = pendingSpeed
         if (hasAnchor) {
-            // Sonic drains on parameter changes. Its new stream metadata is not a seek.
+            // Sonic rounds its tail to whole output frames. Only the input length is exact.
+            drainedDurationUs?.let { currentMediaTimeUs = anchorUs + it }
             anchorUs = currentMediaTimeUs
             elapsedMediaFrames = 0.0
         } else {
             pendingAnchorUs = streamMetadata.positionOffsetUs
         }
+        drainedDurationUs = null
     }
 
     internal fun onSeekFlush() {
         requestedAnchorUs.set(C.TIME_UNSET)
         hasAnchor = false
+        drainedDurationUs = null
         currentSpeed = pendingSpeed
         voices.fill(null)
         pendingAnchorUs = 0L
@@ -100,7 +111,9 @@ class MetronomeAudioProcessor : BaseAudioProcessor() {
             voices.fill(null)
         }
         if (reanchor || snapshot !== activeConfig) {
-            nextTick = lowerBound(snapshot.ticks, currentMediaTimeUs)
+            if (reanchor || snapshot.ticks !== activeConfig?.ticks || snapshot.enabled != activeConfig?.enabled) {
+                nextTick = lowerBound(snapshot.ticks, currentMediaTimeUs)
+            }
             if (!snapshot.enabled) voices.fill(null)
             activeConfig = snapshot
         }

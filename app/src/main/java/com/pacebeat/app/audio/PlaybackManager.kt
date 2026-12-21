@@ -10,7 +10,6 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
-import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
@@ -23,11 +22,11 @@ import com.pacebeat.app.domain.log.DiagnosticLog
 import com.pacebeat.app.domain.model.AppSettings
 import com.pacebeat.app.domain.model.MetronomeConfig
 import com.pacebeat.app.domain.model.MetronomeSound
-import com.pacebeat.app.domain.model.MetronomeTick
 import com.pacebeat.app.domain.model.PlaybackUiState
 import com.pacebeat.app.domain.model.RepeatMode
 import com.pacebeat.app.domain.model.SpeedMatchMode
 import com.pacebeat.app.domain.model.Track
+import com.pacebeat.app.domain.model.TrackPlaybackPlan
 import java.io.File
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
@@ -49,6 +48,15 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+internal fun PlaybackUiState.atPlaybackHead(schedule: TempoSchedule?): PlaybackUiState {
+    val point = schedule?.at(positionMs)
+    return copy(
+        activeSegmentBpm = point?.bpm,
+        currentSpeed = point?.parameters?.speed ?: 1f,
+        currentPitch = point?.parameters?.pitch ?: 1f
+    )
+}
 
 @OptIn(UnstableApi::class)
 class PlaybackManager(
@@ -75,7 +83,7 @@ class PlaybackManager(
     private val trackWrites = Mutex()
     private var order = emptyList<Int>()
     private var gridTrack: Track? = null
-    private var ticks = emptyList<MetronomeTick>()
+    private var lastPlan: TrackPlaybackPlan? = null
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -108,17 +116,6 @@ class PlaybackManager(
                 }
                 settings = incoming
                 refreshPlayback()
-            }
-        }
-        main.launch {
-            PlaybackBridge.activeTempo.collect { point ->
-                if (prepared && point != null && point.schedule === PlaybackBridge.tempoSchedule) {
-                    ui = ui.copy(
-                        activeSegmentBpm = point.bpm,
-                        currentSpeed = point.parameters.speed,
-                        currentPitch = point.parameters.pitch
-                    )
-                }
             }
         }
         main.launch {
@@ -312,62 +309,54 @@ class PlaybackManager(
         ui = ui.copy(
             positionMs = position, durationMs = player.duration.takeIf { it > 0L } ?: track.durationMs,
             isPlaying = player.isPlaying, isBuffering = player.playbackState == Player.STATE_BUFFERING
-        )
+        ).atPlaybackHead(PlaybackBridge.tempoSchedule)
     }
 
     private fun refreshPlayback() {
         val track = ui.currentTrack?.takeIf { prepared }
-        val match = track?.let {
-            bpmCalculator.computeMatchForTrack(
-                it, settings.targetBpm, settings.defaultSpeedStrategy, ui.pitchLock
+        val plan = track?.let {
+            bpmCalculator.buildPlaybackPlan(it, settings.targetBpm, settings.defaultSpeedStrategy, ui.pitchLock)
+        }
+        val previous = lastPlan
+        val currentSchedule = PlaybackBridge.tempoSchedule
+        val schedule = if (track != null && plan != null) {
+            currentSchedule?.takeIf {
+                track.id == gridTrack?.id && track.disableVariableTempo == gridTrack?.disableVariableTempo &&
+                    previous != null && plan.targetBpm == previous.targetBpm && plan.mode == previous.mode &&
+                    plan.pitchLock == previous.pitchLock && plan.segments == previous.segments
+            } ?: TempoSchedule(plan.segments)
+        } else null
+        val changed = schedule !== currentSchedule
+        if (changed) PlaybackBridge.setTempoSchedule(schedule)
+        val head = ui.atPlaybackHead(schedule)
+        if (track != null && plan != null && (changed || track != gridTrack)) {
+            DiagnosticLog.record(
+                "Player",
+                "grid title=${track.title} pos=${head.positionMs}ms bpm=${head.activeSegmentBpm} target=${plan.targetBpm} " +
+                    "mode=${plan.mode} speed=${head.currentSpeed} renderedBpm=${PlaybackBridge.renderedTempo?.bpm} " +
+                    "segments=${plan.segments.size} " +
+                    "range=${plan.segments.minOf { it.speed }}..${plan.segments.maxOf { it.speed }} " +
+                    "var=${track.effectiveVariableTempo} offset=${track.beatOffsetMs}ms " +
+                    "half=${track.halfBeatShift} ticks=${plan.ticks.size}"
             )
         }
-        val rebuild = track?.disableVariableTempo != gridTrack?.disableVariableTempo ||
-            track !== gridTrack || ui.targetBpm != settings.targetBpm || ui.activeMode != match?.mode
-        if (rebuild) {
-            gridTrack = track
-            ticks = if (track != null && match != null) {
-                bpmCalculator.buildMetronomeTicks(track, settings.targetBpm, match.mode)
-            } else emptyList()
-            if (track != null && match != null) {
-                DiagnosticLog.record(
-                    "Player",
-                    "grid title=${track.title} bpm=${track.detectedBpm} target=${settings.targetBpm} " +
-                        "mode=${match.mode} speed=${match.speed} var=${track.effectiveVariableTempo} " +
-                        "offset=${track.beatOffsetMs}ms half=${track.halfBeatShift} ticks=${ticks.size}"
-                )
-            }
-        }
-        val schedule = if (track?.effectiveVariableTempo == true && match != null) {
-            PlaybackBridge.tempoSchedule?.takeIf { !rebuild && it.pitchLock == ui.pitchLock }
-                ?: TempoSchedule(
-                    segments = track.tempoSegments,
-                    anchorBpm = track.detectedBpm ?: settings.targetBpm.toDouble(),
-                    targetBpm = settings.targetBpm,
-                    mode = match.mode,
-                    pitchLock = ui.pitchLock,
-                    computeLockedMatch = bpmCalculator::computeMatchWithLockedOctave
-                )
-        } else null
-        PlaybackBridge.setTempoSchedule(schedule)
-        val point = PlaybackBridge.activeTempo.value ?: schedule?.at(ui.positionMs)
-        val parameters = point?.parameters ?: match?.let { PlaybackParameters(it.speed, it.pitch) }
-        ui = ui.copy(
-            targetBpm = settings.targetBpm, activeMode = match?.mode ?: ui.activeMode,
-            activeSegmentBpm = point?.bpm ?: match?.rawBpm,
-            currentSpeed = parameters?.speed ?: 1f, currentPitch = parameters?.pitch ?: 1f,
+        gridTrack = track
+        lastPlan = plan
+        ui = head.copy(
+            targetBpm = settings.targetBpm, activeMode = plan?.mode ?: ui.activeMode,
             metronomeEnabled = settings.metronomeEnabled,
             songVolume = settings.songVolume, metronomeVolume = settings.metronomeVolume
         )
         PlaybackBridge.updateConfig(
             MetronomeConfig(
                 settings.metronomeEnabled, settings.songVolume, settings.metronomeVolume,
-                settings.metronomeSound, settings.accentPattern, ticks
+                settings.metronomeSound, settings.accentPattern, plan?.ticks.orEmpty()
             )
         )
         val player = controller ?: return
-        if (schedule == null && parameters != null && player.playbackParameters != parameters) {
-            player.playbackParameters = parameters
+        if (changed && track?.effectiveVariableTempo == false && schedule != null) {
+            val parameters = schedule.at(head.positionMs).parameters
+            if (player.playbackParameters != parameters) player.playbackParameters = parameters
         }
     }
 
@@ -457,7 +446,7 @@ class PlaybackManager(
 
     override fun toggleSpeedMatchMode() = editTrack { track ->
         val mode = bpmCalculator.computeMatchForTrack(
-            track, settings.targetBpm, settings.defaultSpeedStrategy, ui.pitchLock
+            track, settings.targetBpm, settings.defaultSpeedStrategy, ui.pitchLock, ui.positionMs
         ).mode
         updateTrackPreferredMode(
             track.id, if (mode == SpeedMatchMode.MATCH_180) SpeedMatchMode.MATCH_90 else SpeedMatchMode.MATCH_180

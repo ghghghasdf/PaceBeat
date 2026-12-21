@@ -13,12 +13,22 @@ class PaceBeatAudioProcessorChain(
     val metronomeAudioProcessor: MetronomeAudioProcessor = MetronomeAudioProcessor()
 ) : AudioProcessorChain {
     private val sonicAudioProcessor = SonicAudioProcessor()
+    private val timedSonic = object : AudioProcessor by sonicAudioProcessor {
+        override fun queueEndOfStream() {
+            sonicAudioProcessor.queueEndOfStream()
+            metronomeAudioProcessor.onSonicDrain(sonicAudioProcessor.processedInputBytes)
+        }
+
+        override fun flush(streamMetadata: AudioProcessor.StreamMetadata) {
+            sonicAudioProcessor.flush(streamMetadata)
+        }
+    }
 
     override fun getAudioProcessors(): Array<AudioProcessor> =
-        arrayOf(sonicAudioProcessor, metronomeAudioProcessor)
+        arrayOf(timedSonic, metronomeAudioProcessor)
 
-    internal fun scheduleTempo(trackRelativeUs: Long, sink: AudioSink) {
-        val point = PlaybackBridge.tempoSchedule?.at(trackRelativeUs / 1_000L) ?: return
+    internal fun scheduleTempo(trackRelativeUs: Long, sink: AudioSink): Long? {
+        val point = PlaybackBridge.tempoSchedule?.at(trackRelativeUs / 1_000L) ?: return null
         // Only DefaultAudioSink can drain the previous Sonic output before changing its speed.
         if (sink.playbackParameters != point.parameters) {
             DiagnosticLog.recordAudioEvent(
@@ -31,6 +41,7 @@ class PaceBeatAudioProcessorChain(
             sink.playbackParameters = point.parameters
         }
         PlaybackBridge.publishTempo(point)
+        return point.nextStartUs
     }
 
     override fun applyPlaybackParameters(params: PlaybackParameters): PlaybackParameters {

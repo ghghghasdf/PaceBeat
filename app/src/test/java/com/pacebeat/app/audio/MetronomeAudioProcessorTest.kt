@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.audio.AudioProcessingPipeline
 import androidx.media3.common.audio.AudioProcessor
@@ -16,10 +18,11 @@ import com.pacebeat.app.domain.contract.LibraryStore
 import com.pacebeat.app.domain.contract.SettingsStore
 import com.pacebeat.app.domain.model.AccentPattern
 import com.pacebeat.app.domain.model.AppSettings
+import com.pacebeat.app.domain.model.DefaultSpeedStrategy.FAST_FIRST
 import com.pacebeat.app.domain.model.MetronomeConfig
 import com.pacebeat.app.domain.model.MetronomeSound
 import com.pacebeat.app.domain.model.MetronomeTick
-import com.pacebeat.app.domain.model.SpeedMatchMode
+import com.pacebeat.app.domain.model.PlaybackUiState
 import com.pacebeat.app.domain.model.TempoSegment
 import com.pacebeat.app.domain.model.Track
 import com.pacebeat.app.domain.model.TrackSourceType
@@ -150,22 +153,70 @@ class MetronomeAudioProcessorTest {
         assertTrue(after.getShort(nextBeat * 2) != 0.toShort())
     }
 
+    private fun variableTrack(anchor: Double, vararg bpms: Double) = Track(
+        "id", "track", "", TrackSourceType.LOCAL, "song.wav",
+        detectedBpm = anchor, durationMs = bpms.size * 1_000L, isVariableTempo = true,
+        tempoSegments = bpms.mapIndexed { i, bpm -> TempoSegment(i * 1_000L, (i + 1) * 1_000L, bpm) }
+    )
+
+    private fun renderDice(ticks: List<MetronomeTick>): List<ShortArray> {
+        val chain = PaceBeatAudioProcessorChain()
+        chain.metronomeAudioProcessor.updateConfig(config.copy(ticks = ticks))
+        val speeds = listOf(180f / 131, 180f / 183, 180f / 131)
+        chain.applyPlaybackParameters(PlaybackParameters(speeds.first(), 1f))
+        val pipeline = AudioProcessingPipeline(ImmutableList.copyOf(chain.audioProcessors))
+        pipeline.configure(AudioProcessor.AudioFormat(48_000, 1, C.ENCODING_PCM_16BIT))
+        fun output(): ShortArray {
+            val buffer = pipeline.output
+            return ShortArray(buffer.remaining() / 2) { buffer.short }
+        }
+        return speeds.indices.map { i ->
+            pipeline.flush(AudioProcessor.StreamMetadata.DEFAULT)
+            val input = ByteBuffer.allocateDirect(48_000 * 2).order(ByteOrder.nativeOrder())
+            pipeline.queueInput(input)
+            assertFalse(input.hasRemaining())
+            val rendered = output()
+            speeds.getOrNull(i + 1)?.let { chain.applyPlaybackParameters(PlaybackParameters(it, 1f)) }
+            pipeline.queueEndOfStream()
+            val drained = output()
+            assertTrue(pipeline.isEnded)
+            rendered + drained
+        }
+    }
+
+    @Test
+    fun repeatedSonicDrainsStartOnTheExactMediaFrameDespiteFractionalOutputLengths() {
+        val rendered = renderDice(listOf(MetronomeTick(1_000_013, true, 0), MetronomeTick(2_000_023, true, 1)))
+        assertEquals(0, rendered[1].indexOfFirst { it != 0.toShort() })
+        assertEquals(0, rendered[2].indexOfFirst { it != 0.toShort() })
+    }
+
+    @Test
+    fun diceTransitionsKeepTheRunnerCadenceThroughBothSonicDrains() {
+        val plan = BpmMatcher().buildPlaybackPlan(
+            variableTrack(131.0, 131.0, 91.5, 131.0), 180, FAST_FIRST, true
+        )
+        val pcm = renderDice(plan.ticks).reduce { a, b -> a + b }
+        assertEquals(8, plan.ticks.size)
+        for (i in 0 until 8) {
+            val expected = i * 16_000
+            val start = (maxOf(0, expected - 2)..expected + 2).first { pcm[it] != 0.toShort() }
+            assertTrue("tick $i at frame $start", abs(start - expected) <= 1)
+        }
+    }
+
     @Test
     fun scheduleKeepsTheTrackOctaveAcrossTheTargetBpm() {
-        val schedule = TempoSchedule(
-            listOf(TempoSegment(0, 1_000, 179.0), TempoSegment(1_000, 2_000, 181.0)),
-            180.0, 180, SpeedMatchMode.MATCH_180, true, BpmMatcher()::computeMatchWithLockedOctave
-        )
+        val track = variableTrack(180.0, 179.0, 181.0)
+        val schedule = TempoSchedule(BpmMatcher().buildPlaybackPlan(track, 180, FAST_FIRST, true).segments)
         assertEquals(180f / 179f, schedule.at(999).parameters.speed, 0f)
         assertEquals(180f / 181f, schedule.at(1_000).parameters.speed, 0f)
     }
 
     @Test
     fun variableTempoAppliesBeforeTheFirstBufferAtTheTrackRelativeBoundary() {
-        val schedule = TempoSchedule(
-            listOf(TempoSegment(0, 1_000, 120.0), TempoSegment(1_000, 2_000, 150.0)),
-            120.0, 180, SpeedMatchMode.MATCH_180, false, BpmMatcher()::computeMatchWithLockedOctave
-        )
+        val track = variableTrack(120.0, 120.0, 150.0)
+        val schedule = TempoSchedule(BpmMatcher().buildPlaybackPlan(track, 180, FAST_FIRST, false).segments)
         val chain = PaceBeatAudioProcessorChain()
         val changes = mutableListOf<PlaybackParameters>()
         val atInput = mutableListOf<PlaybackParameters>()
@@ -196,7 +247,75 @@ class MetronomeAudioProcessorTest {
             val second = PlaybackParameters(1.2f, 1.2f)
             assertEquals(listOf(first, second, second), atInput)
             assertEquals(listOf(first, second), changes)
-            assertEquals(150.0, PlaybackBridge.activeTempo.value!!.bpm, 0.0)
+            assertEquals(150.0, PlaybackBridge.renderedTempo!!.bpm, 0.0)
+
+            val edited = PlaybackUiState(positionMs = 999, songVolume = 0.5f).atPlaybackHead(schedule)
+            assertEquals(120.0, edited.activeSegmentBpm!!, 0.0)
+            assertEquals(1.5f, edited.currentSpeed, 0f)
+            assertEquals(1.5f, edited.currentPitch, 0f)
+            val crossed = edited.copy(positionMs = 1_000).atPlaybackHead(schedule)
+            assertEquals(150.0, crossed.activeSegmentBpm!!, 0.0)
+            assertEquals(1.2f, crossed.currentSpeed, 0f)
+            assertEquals(1.2f, crossed.currentPitch, 0f)
+
+            val fixed = track.copy(disableVariableTempo = true)
+            PlaybackBridge.setTempoSchedule(TempoSchedule(
+                BpmMatcher().buildPlaybackPlan(fixed, 180, FAST_FIRST, false).segments
+            ))
+            sink.handleBuffer(input, offset + 1_100_000, 1)
+            assertEquals(first, atInput.last())
+            PlaybackBridge.setTempoSchedule(schedule)
+            sink.handleBuffer(input, offset + 1_200_000, 1)
+            assertEquals(second, atInput.last())
+        } finally {
+            PlaybackBridge.setTempoSchedule(null)
+        }
+    }
+
+    @Test
+    fun sinkSplitsAtBoundaryFrameAndRetriesEachPartialWriteWithItsOwnTimestamp() {
+        val track = variableTrack(120.0, 120.0, 150.0)
+        val schedule = TempoSchedule(BpmMatcher().buildPlaybackPlan(track, 180, FAST_FIRST, true).segments)
+        val offset = 10_000_000L
+        val input = ByteBuffer.allocateDirect(200).order(ByteOrder.nativeOrder())
+        input.position(8)
+        val writes = mutableListOf<Triple<Long, Int, Float>>()
+        var parameters = PlaybackParameters.DEFAULT
+        val delegate = Proxy.newProxyInstance(
+            AudioSink::class.java.classLoader, arrayOf(AudioSink::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "configure", "setOutputStreamOffsetUs" -> Unit
+                "getPlaybackParameters" -> parameters
+                "setPlaybackParameters" -> { parameters = args[0] as PlaybackParameters }
+                "handleBuffer" -> {
+                    val buffer = args[0] as ByteBuffer
+                    assertTrue(input === buffer)
+                    writes.add(Triple(args[1] as Long - offset, buffer.remaining(), parameters.speed))
+                    buffer.position(buffer.position() + minOf(64, buffer.remaining()))
+                    !buffer.hasRemaining()
+                }
+                else -> error(method.name)
+            }
+        } as AudioSink
+        val sink = PaceBeatAudioSink(delegate, PaceBeatAudioProcessorChain())
+        sink.configure(Format.Builder().setSampleMimeType(MimeTypes.AUDIO_RAW)
+            .setSampleRate(48_000).setChannelCount(2).setPcmEncoding(C.ENCODING_PCM_16BIT).build(), 0, null)
+        sink.setOutputStreamOffsetUs(offset)
+        PlaybackBridge.setTempoSchedule(schedule)
+        try {
+            assertFalse(sink.handleBuffer(input, offset + 999_500, 1))
+            assertEquals(72, input.position())
+            assertEquals(200, input.limit())
+            assertFalse(sink.handleBuffer(input, offset + 999_500, 1))
+            assertEquals(168, input.position())
+            assertEquals(200, input.limit())
+            assertTrue(sink.handleBuffer(input, offset + 999_500, 1))
+            assertFalse(input.hasRemaining())
+            assertEquals(listOf(
+                Triple(999_500L, 96, 1.5f), Triple(999_500L, 32, 1.5f),
+                Triple(1_000_000L, 96, 1.2f), Triple(1_000_000L, 32, 1.2f)
+            ), writes)
         } finally {
             PlaybackBridge.setTempoSchedule(null)
         }
@@ -259,6 +378,25 @@ class MetronomeAudioProcessorTest {
             clipped = clipped || right == 1f
         }
         assertTrue(clipped)
+    }
+
+    @Test
+    fun liveHalfBeatAndOffsetChangesUseThePlayingMediaClock() {
+        val track = Track(
+            "id", "song", "", TrackSourceType.LOCAL, "song.wav", durationMs = 1_500,
+            detectedBpm = 120.0, beatsMs = listOf(0, 500, 1_000)
+        )
+        fun grid(track: Track) = config.copy(ticks = BpmMatcher().buildPlaybackPlan(
+            track, 180, FAST_FIRST, true
+        ).ticks)
+        val p = processor(grid(track))
+        p.setSpeed(1.5f)
+        samples(p, 12_000)
+        val shifted = track.copy(halfBeatShift = true)
+        p.updateConfig(grid(shifted))
+        assertEquals(12_000, samples(p, 14_400).indexOfFirst { it != 0.toShort() })
+        p.updateConfig(grid(shifted.copy(beatOffsetMs = -50)))
+        assertEquals(12_000, samples(p, 12_100).indexOfFirst { it != 0.toShort() })
     }
 
     @Test

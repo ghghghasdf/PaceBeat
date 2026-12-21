@@ -4,34 +4,23 @@ import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
 import com.pacebeat.app.domain.contract.PlaybackController
-import com.pacebeat.app.domain.model.BpmMatchComputation
 import com.pacebeat.app.domain.model.MetronomeConfig
-import com.pacebeat.app.domain.model.SpeedMatchMode
-import com.pacebeat.app.domain.model.TempoSegment
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import com.pacebeat.app.domain.model.SegmentPlaybackSpec
 
-internal class TempoSchedule(
-    segments: List<TempoSegment>,
-    anchorBpm: Double,
-    targetBpm: Int,
-    mode: SpeedMatchMode,
-    val pitchLock: Boolean,
-    computeLockedMatch: (
-        rawBpm: Double, anchorBpm: Double, targetBpm: Int, mode: SpeedMatchMode, pitchLock: Boolean
-    ) -> BpmMatchComputation
-) {
+internal class TempoSchedule(segments: List<SegmentPlaybackSpec>) {
     class Point(
         val schedule: TempoSchedule,
         val startMs: Long,
+        val nextStartUs: Long?,
         val bpm: Double,
         val parameters: PlaybackParameters
     )
 
-    // Resolve the calculator on the control thread, never in the PCM hot path.
-    private val points = segments.map {
-        val match = computeLockedMatch(it.bpm, anchorBpm, targetBpm, mode, pitchLock)
-        Point(this, it.startMs, it.bpm, PlaybackParameters(match.speed, match.pitch))
+    private val points = segments.mapIndexed { index, segment ->
+        Point(
+            this, segment.startMs, segments.getOrNull(index + 1)?.startMs?.times(1_000L),
+            segment.rawBpm, PlaybackParameters(segment.speed, segment.pitch)
+        )
     }
 
     fun at(positionMs: Long): Point {
@@ -52,20 +41,20 @@ internal object PlaybackBridge {
     @Volatile var controller: PlaybackController? = null
     @Volatile var tempoSchedule: TempoSchedule? = null
         private set
-    private val renderedTempo = MutableStateFlow<TempoSchedule.Point?>(null)
-    val activeTempo = renderedTempo.asStateFlow()
+    @Volatile var renderedTempo: TempoSchedule.Point? = null
+        private set
 
     @Synchronized
     fun setTempoSchedule(schedule: TempoSchedule?) {
         if (schedule === tempoSchedule) return
         tempoSchedule = schedule
-        renderedTempo.value = null
+        renderedTempo = null
     }
 
     fun publishTempo(point: TempoSchedule.Point) {
-        if (point === renderedTempo.value) return
+        if (point === renderedTempo) return
         synchronized(this) {
-            if (point.schedule === tempoSchedule) renderedTempo.value = point
+            if (point.schedule === tempoSchedule) renderedTempo = point
         }
     }
 

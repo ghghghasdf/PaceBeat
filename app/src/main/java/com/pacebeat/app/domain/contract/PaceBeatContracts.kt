@@ -15,6 +15,7 @@ import com.pacebeat.app.domain.model.Playlist
 import com.pacebeat.app.domain.model.PlaylistWithTracks
 import com.pacebeat.app.domain.model.SpeedMatchMode
 import com.pacebeat.app.domain.model.Track
+import com.pacebeat.app.domain.model.TrackPlaybackPlan
 import com.pacebeat.app.domain.model.UpdateUiState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,6 +63,13 @@ interface BpmMatchCalculator {
         targetBpm: Int,
         mode: SpeedMatchMode
     ): List<MetronomeTick>
+
+    fun buildPlaybackPlan(
+        track: Track,
+        targetBpm: Int,
+        strategy: DefaultSpeedStrategy,
+        pitchLock: Boolean
+    ): TrackPlaybackPlan
 }
 
 interface SettingsStore {

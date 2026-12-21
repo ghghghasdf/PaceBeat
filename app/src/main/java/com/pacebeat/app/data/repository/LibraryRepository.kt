@@ -42,7 +42,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-const val CURRENT_ANALYSIS_VERSION = 2
+const val CURRENT_ANALYSIS_VERSION = 3
 
 class LibraryRepository(
     context: Context,

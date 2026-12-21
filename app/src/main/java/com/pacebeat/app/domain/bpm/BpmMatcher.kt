@@ -4,12 +4,18 @@ import com.pacebeat.app.domain.contract.BpmMatchCalculator
 import com.pacebeat.app.domain.model.BpmMatchComputation
 import com.pacebeat.app.domain.model.DefaultSpeedStrategy
 import com.pacebeat.app.domain.model.MetronomeTick
+import com.pacebeat.app.domain.model.SegmentPlaybackSpec
 import com.pacebeat.app.domain.model.SpeedMatchMode
+import com.pacebeat.app.domain.model.TempoSegment
 import com.pacebeat.app.domain.model.Track
+import com.pacebeat.app.domain.model.TrackPlaybackPlan
+import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.ceil
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.roundToLong
+import kotlin.math.sin
 
 class BpmMatcher : BpmMatchCalculator {
     override fun normalizeBpm(rawBpm: Double, targetBpm: Int): Pair<Double, Int> {
@@ -63,101 +69,201 @@ class BpmMatcher : BpmMatchCalculator {
         )
     }
 
-    private fun Track.localBpm(positionMs: Long): Double? {
-        if (effectiveVariableTempo) {
-            val index = tempoSegments.binarySearchBy(positionMs) { it.startMs }
-            return tempoSegments[if (index >= 0) index else (-index - 2).coerceAtLeast(0)].bpm
-        }
-        return detectedBpm
+    private fun Track.segmentIndex(positionMs: Long): Int {
+        if (!effectiveVariableTempo) return 0
+        val index = tempoSegments.binarySearchBy(positionMs) { it.startMs }
+        return if (index >= 0) index else (-index - 2).coerceAtLeast(0)
     }
 
-    override fun bpmAtPosition(track: Track, positionMs: Long) = track.localBpm(positionMs) ?: 180.0
+    override fun bpmAtPosition(track: Track, positionMs: Long) =
+        if (track.effectiveVariableTempo) track.tempoSegments[track.segmentIndex(positionMs)].bpm
+        else track.detectedBpm ?: 180.0
+
+    private fun Track.anchorBpm(targetBpm: Int) =
+        detectedBpm?.takeIf { it.isFinite() && it > 0 } ?: targetBpm.toDouble()
+
+    private fun Track.mode(targetBpm: Int, strategy: DefaultSpeedStrategy) =
+        preferredMatchMode ?: resolveDefaultMode(anchorBpm(targetBpm), targetBpm, strategy)
 
     override fun computeMatchForTrack(
         track: Track, targetBpm: Int, strategy: DefaultSpeedStrategy,
         pitchLock: Boolean, positionMs: Long
     ): BpmMatchComputation {
-        val bpm = track.localBpm(positionMs) ?: targetBpm.toDouble()
-        val anchor = track.detectedBpm
-        val mode = track.preferredMatchMode ?: resolveDefaultMode(anchor ?: bpm, targetBpm, strategy)
-        if (track.effectiveVariableTempo && anchor != null) {
-            return computeMatchWithLockedOctave(bpm, anchor, targetBpm, mode, pitchLock)
+        val mode = track.mode(targetBpm, strategy)
+        val segment = playbackSegments(track, targetBpm, mode, pitchLock)[track.segmentIndex(positionMs)]
+        return BpmMatchComputation(
+            segment.rawBpm, segment.normalizedBpm, segment.octaveExponent, mode,
+            segment.speed, segment.pitch, targetBpm
+        )
+    }
+
+    override fun buildPlaybackPlan(
+        track: Track, targetBpm: Int, strategy: DefaultSpeedStrategy, pitchLock: Boolean
+    ): TrackPlaybackPlan {
+        val mode = track.mode(targetBpm, strategy)
+        val segments = playbackSegments(track, targetBpm, mode, pitchLock)
+        return TrackPlaybackPlan(mode, targetBpm, pitchLock, segments, ticks(track, mode, segments))
+    }
+
+    private fun playbackSegments(
+        track: Track, targetBpm: Int, mode: SpeedMatchMode, pitchLock: Boolean
+    ): List<SegmentPlaybackSpec> = buildList {
+        val anchor = track.anchorBpm(targetBpm)
+        val anchorExponent = normalizeBpm(anchor, targetBpm).second
+        val subdivision = if (mode == SpeedMatchMode.MATCH_90) 2.0 else 1.0
+        var exponent = anchorExponent
+        fun ticksPerBeat() = Math.scalb(subdivision, exponent)
+        fun spec(start: Long, end: Long, raw: Double): SegmentPlaybackSpec {
+            val q = ticksPerBeat()
+            val speed = (targetBpm / (raw * q)).toFloat().coerceIn(0.25f, 4f)
+            return SegmentPlaybackSpec(
+                start, end, raw, Math.scalb(raw, exponent), exponent, q,
+                speed, if (pitchLock) 1f else speed
+            )
         }
-        return computeMatch(bpm, targetBpm, mode, pitchLock)
+        if (!track.effectiveVariableTempo) {
+            add(spec(0, track.durationMs, anchor))
+            return@buildList
+        }
+
+        val low = minOf(0.70, targetBpm / (anchor * ticksPerBeat()) * 0.85)
+        val segments = track.tempoSegments
+        var first = 0
+        while (first < segments.size) {
+            var min = segments[first].bpm
+            var max = min
+            var end = first + 1
+            while (end < segments.size) {
+                val nextMin = minOf(min, segments[end].bpm)
+                val nextMax = maxOf(max, segments[end].bpm)
+                if (nextMax / nextMin > 1.06) break
+                min = nextMin
+                max = nextMax
+                end++
+            }
+            val bpm = weightedMedian(segments.subList(first, end))
+            if (abs(bpm - anchor) <= anchor * 0.06) {
+                exponent = anchorExponent
+            } else {
+                while (targetBpm / (bpm * ticksPerBeat()) > 1.52 && ticksPerBeat() < 16.0) exponent++
+                while (targetBpm / (bpm * ticksPerBeat()) < low && ticksPerBeat() > 0.125) exponent--
+            }
+            // If the octave limits would force Sonic to clamp, cadence takes priority.
+            if ((targetBpm / (min * ticksPerBeat())).toFloat() >= 4f ||
+                (targetBpm / (max * ticksPerBeat())).toFloat() <= 0.25f
+            ) {
+                exponent = normalizeBpm(bpm, targetBpm).second
+            }
+            for (i in first until end) {
+                val segment = segments[i]
+                add(spec(segment.startMs, segment.endMs, segment.bpm))
+            }
+            first = end
+        }
+    }
+
+    private fun weightedMedian(regime: List<TempoSegment>): Double {
+        var remaining = (regime.sumOf { it.endMs - it.startMs } + 1) / 2
+        return regime.sortedBy { it.bpm }.first {
+            remaining -= it.endMs - it.startMs
+            remaining <= 0
+        }.bpm
     }
 
     override fun buildMetronomeTicks(
         track: Track, targetBpm: Int, mode: SpeedMatchMode
+    ): List<MetronomeTick> = ticks(track, mode, playbackSegments(track, targetBpm, mode, pitchLock = true))
+
+    private fun fixedPhase(track: Track, anchor: Double): Double {
+        val period = 60_000.0 / anchor
+        var segment = 0
+        val nearAnchor = track.beatsMs.filter { beat ->
+            while (segment < track.tempoSegments.size && beat >= track.tempoSegments[segment].endMs) segment++
+            val current = track.tempoSegments.getOrNull(segment)
+            current != null && beat >= current.startMs && abs(current.bpm - anchor) <= anchor * 0.06
+        }
+        var x = 0.0
+        var y = 0.0
+        for (beat in nearAnchor.ifEmpty { track.beatsMs }) {
+            val angle = 2 * PI * (beat % period) / period
+            x += cos(angle)
+            y += sin(angle)
+        }
+        val phase = atan2(y, x) * period / (2 * PI)
+        val wrapped = if (phase < 0) phase + period else phase
+        return if (wrapped >= period - 2.0) 0.0 else wrapped
+    }
+
+    private fun ticks(
+        track: Track, mode: SpeedMatchMode, segments: List<SegmentPlaybackSpec>
     ): List<MetronomeTick> = buildList {
-        val raw = track.detectedBpm?.takeIf { it > 0 && it.isFinite() } ?: targetBpm.toDouble()
         val beats = track.beatsMs
-        val stride = if (mode == SpeedMatchMode.MATCH_90) 0.5 else 1.0
-        val shift = if (track.halfBeatShift) 0.5 else 0.0
+        val shift = if (!track.halfBeatShift) 0.0 else if (mode == SpeedMatchMode.MATCH_90) 1.0 else 0.5
         var index = 0
         var next = shift
+        var primaryOrigin = 0
+        var q = segments.first().ticksPerRawBeat
 
-        // Carry fractional beats through segment boundaries without accumulating rounded beat times.
-        fun interval(start: Double, length: Double, phase: Double, last: Boolean) {
-            val end = if (last) phase + shift else phase
+        // Carry distance to the next runner tick, not a fraction of the old song beat.
+        fun interval(start: Double, stop: Double, segment: SegmentPlaybackSpec, count: Double, last: Boolean = false) {
+            if (q != segment.ticksPerRawBeat) {
+                q = segment.ticksPerRawBeat
+                primaryOrigin = index
+            }
+            val end = if (last) count + shift else count
             while (next < end) {
-                val ms = start + length * next / phase
+                val ms = start + (stop - start) * next / count
                 val us = (ms * 1000).roundToLong() + track.beatOffsetMs * 1000L
-                val primary = mode == SpeedMatchMode.MATCH_180 || index % 2 == 0
+                val primary = q <= 1.0 || (index - primaryOrigin) % q.toInt() == 0
                 if (us >= 0) add(MetronomeTick(us, primary, index))
                 index++
-                next += stride
+                next++
             }
-            next -= phase
+            next -= count
         }
-        val (normalized, exponent) = normalizeBpm(raw, targetBpm)
-        val scale = Math.scalb(1.0, exponent)
-        val first = beats.firstOrNull() ?: 0L
-        if (track.effectiveVariableTempo && beats.isEmpty()) {
-            for (segment in track.tempoSegments) {
-                val start = maxOf(first, segment.startMs)
-                val length = (segment.endMs - start).toDouble()
-                val subNorm = segment.bpm * scale
-                if (length > 0) interval(start.toDouble(), length, length * subNorm / 60_000, false)
+
+        var segmentIndex = 0
+        var start = when {
+            beats.isEmpty() -> 0.0
+            track.disableVariableTempo -> fixedPhase(track, segments.first().rawBpm)
+            else -> beats.first().toDouble()
+        }
+        fun integrateUntil(end: Double) {
+            while (start < end) {
+                val segment = segments[segmentIndex]
+                val cut = if (segmentIndex == segments.lastIndex) end else minOf(end, segment.endMs.toDouble())
+                val count = (cut - start) * segment.rawBpm * segment.ticksPerRawBeat / 60_000
+                interval(start, cut, segment, count)
+                start = cut
+                if (cut < end) segmentIndex++
             }
-        } else if (beats.isEmpty() || track.disableVariableTempo) {
-            val length = 60_000.0 / if (track.disableVariableTempo) raw * scale else normalized
-            val count = ceil((track.durationMs - first) / length).toInt().coerceAtLeast(0)
-            repeat(count) { interval(first + it * length, length, 1.0, it == count - 1) }
-        } else {
-            val segments = if (track.effectiveVariableTempo) track.tempoSegments else emptyList()
-            var segment = 0
-            var start = first.toDouble()
-            beats.forEachIndexed { i, beat ->
-                while (segment < segments.lastIndex && segments[segment].endMs <= beat) segment++
-                val end = beats.getOrNull(i + 1)
-                if (end != null && segment < segments.lastIndex && segments[segment].endMs < end) {
-                    while (start < end) {
-                        val current = segments[segment]
-                        val cut = if (segment == segments.lastIndex) end else minOf(current.endMs, end)
-                        val length = cut - start
-                        interval(start, length, length * current.bpm * scale / 60_000, false)
-                        start = cut.toDouble()
-                        if (cut < end) segment++
-                    }
-                    return@forEachIndexed
+        }
+        if (beats.isEmpty() || track.disableVariableTempo) {
+            integrateUntil(track.durationMs.toDouble())
+            return@buildList
+        }
+        beats.forEachIndexed { i, beat ->
+            while (segmentIndex < segments.lastIndex && segments[segmentIndex].endMs <= beat) segmentIndex++
+            val segment = segments[segmentIndex]
+            val end = beats.getOrNull(i + 1)
+            val period = 60_000.0 / segment.rawBpm
+            // A phase reset can truncate either side of a cut. Two rounded timestamps differ by up to 1 ms.
+            val afterCut = segmentIndex > 0 && (beats.getOrNull(i - 1) ?: beat) <= segment.startMs
+            val reachesCut = end != null && segmentIndex < segments.lastIndex && segment.endMs <= end
+            if (track.effectiveVariableTempo && end == null) {
+                integrateUntil(track.durationMs.toDouble())
+            } else if (end != null && (reachesCut || afterCut && abs(end - beat - period) > 1.0)) {
+                integrateUntil(end.toDouble())
+            } else {
+                val predicted = start + period
+                val stop = when {
+                    end == null -> beats.getOrNull(i - 1)?.let { start + (beat - it) } ?: predicted
+                    // A mid-beat cut leaves fractional phase; don't add millisecond measurement rounding.
+                    next % minOf(segment.ticksPerRawBeat, 0.5) != 0.0 && predicted.roundToLong() == end -> predicted
+                    else -> end.toDouble()
                 }
-                if (segments.isNotEmpty()) {
-                    val period = 60_000 / segments[segment].bpm
-                    // After a mid-beat cut, avoid adding millisecond rounding jitter to fractional ticks.
-                    val predicted = start + period
-                    val stop = when {
-                        end == null -> predicted
-                        next % minOf(scale, 0.5) != 0.0 && predicted.roundToLong() == end -> predicted
-                        else -> end.toDouble()
-                    }
-                    interval(start, stop - start, scale, end == null)
-                    start = stop
-                    return@forEachIndexed
-                }
-                val length = beats.getOrNull(i + 1)?.let { (it - beat).toDouble() }
-                    ?: beats.getOrNull(i - 1)?.let { (beat - it).toDouble() }
-                    ?: (60_000.0 * scale / normalized)
-                interval(beat.toDouble(), length, scale, i == beats.lastIndex)
+                interval(start, stop, segment, segment.ticksPerRawBeat, end == null)
+                start = stop
             }
         }
     }

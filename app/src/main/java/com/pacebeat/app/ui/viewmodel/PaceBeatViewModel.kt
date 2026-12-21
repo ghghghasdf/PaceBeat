@@ -154,12 +154,10 @@ class PaceBeatViewModel(
 
     fun displayMatch(state: PlaybackUiState): BpmMatchComputation? {
         val track = state.currentTrack ?: return null
-        val anchor = track.detectedBpm ?: return null
-        if (!track.effectiveVariableTempo) {
-            return bpmCalculator.computeMatch(anchor, state.targetBpm, state.activeMode, state.pitchLock)
-        }
-        val bpm = state.activeSegmentBpm ?: bpmCalculator.bpmAtPosition(track, state.positionMs)
-        return bpmCalculator.computeMatchWithLockedOctave(bpm, anchor, state.targetBpm, state.activeMode, state.pitchLock)
+        if (track.detectedBpm == null) return null
+        return bpmCalculator.computeMatchForTrack(
+            track, state.targetBpm, settings.value.defaultSpeedStrategy, state.pitchLock, state.positionMs
+        )
     }
 
     class Factory(

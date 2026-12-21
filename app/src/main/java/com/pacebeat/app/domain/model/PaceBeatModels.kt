@@ -146,6 +146,26 @@ data class BpmMatchComputation(
     val targetBpm: Int
 )
 
+data class SegmentPlaybackSpec(
+    val startMs: Long,
+    val endMs: Long,
+    val rawBpm: Double,
+    val normalizedBpm: Double,
+    val octaveExponent: Int,
+    /** Effective runner metronome ticks per raw song beat (e.g., 0.5, 1.0, 2.0). */
+    val ticksPerRawBeat: Double,
+    val speed: Float,
+    val pitch: Float
+)
+
+data class TrackPlaybackPlan(
+    val mode: SpeedMatchMode,
+    val targetBpm: Int,
+    val pitchLock: Boolean,
+    val segments: List<SegmentPlaybackSpec>,
+    val ticks: List<MetronomeTick>
+)
+
 data class MetronomeTick(
     val mediaTimeUs: Long,
     /** True for primary song beat, false for half-beat subdivision tick in MATCH_90 */

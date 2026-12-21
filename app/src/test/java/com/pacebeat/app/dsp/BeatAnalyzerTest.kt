@@ -17,8 +17,10 @@ class BeatAnalyzerTest {
     private val rate = 22050
     private val analyzer = BeatAnalyzer()
 
-    private fun clicks(start: Int, end: Int, bpm: Int) =
+    private fun clicks(start: Double, end: Int, bpm: Double) =
         generateSequence(0) { it + 1 }.map { start + it * 60000.0 / bpm }.takeWhile { it < end }.toList()
+
+    private fun clicks(start: Int, end: Int, bpm: Int) = clicks(start.toDouble(), end, bpm.toDouble())
 
     private fun render(times: List<Double>, seconds: Int): FloatArray {
         val samples = FloatArray(rate * seconds)
@@ -54,6 +56,105 @@ class BeatAnalyzerTest {
     @Test fun steady95() = steady(95)
     @Test fun steady128() = steady(128)
     @Test fun steady172() = steady(172)
+
+    @Test fun alternatingAccentsKeepTheFullPulse() {
+        val pulse = clicks(173, 40000, 131)
+        val samples = render(pulse, 40)
+        for (beat in 1 until pulse.size step 2) {
+            val start = (pulse[beat] * rate / 1000).roundToInt()
+            for (i in start until minOf(start + rate / 12, samples.size)) samples[i] *= 0.29f
+        }
+        val result = analyzer.analyzePcm(samples, rate)
+        assertEquals(131.0, result.detectedBpm, 0.5)
+        alignment(pulse, result.beatsMs, 15)
+    }
+
+    @Test fun shortIntroAndDottedRhythmsDoNotDisplaceThePulse() {
+        for (bpm in listOf(90, 131)) {
+            val pulse = clicks(173, 54000, bpm)
+            val samples = render(pulse, 54)
+            val accents = render(
+                clicks(50, 6500, 188) + clicks(18300.0, 25500, bpm * 4.0 / 3) +
+                    clicks(37400.0, 44000, bpm * 2.0 / 3),
+                54
+            )
+            for (i in samples.indices) samples[i] = samples[i] * 0.3f + accents[i]
+            val result = analyzer.analyzePcm(samples, rate)
+            assertFalse("$bpm: ${result.tempoSegments}", result.isVariableTempo)
+            assertEquals(bpm.toDouble(), result.detectedBpm, 0.5)
+            alignment(pulse, result.beatsMs, 15)
+        }
+    }
+
+    @Test fun changeUpKeepsOneHalfTimeGrooveAndResetsPhase() {
+        val first = clicks(173, 21000, 131)
+        val change = clicks(21060.0, 45000, 91.5)
+        val last = clicks(45230, 65000, 131)
+        val samples = render(first + change + last, 65)
+        val subdivisions = render(change.drop(6).map { it + 30000 / 91.5 }, 65)
+        for (i in samples.indices) samples[i] += subdivisions[i] * 0.45f
+        val result = analyzer.analyzePcm(samples, rate)
+        assertTrue(result.isVariableTempo)
+        assertEquals(3, result.tempoSegments.size)
+        val (a, b, c) = result.tempoSegments
+        assertEquals(0L, a.startMs)
+        assertEquals(a.endMs, b.startMs)
+        assertEquals(b.endMs, c.startMs)
+        assertEquals(65000L, c.endMs)
+        assertEquals(21000.0, b.startMs.toDouble(), 1500.0)
+        assertEquals(45000.0, c.startMs.toDouble(), 1500.0)
+        assertEquals(131.0, a.bpm, 0.5)
+        assertEquals(91.5, b.bpm, 0.5)
+        assertEquals(131.0, c.bpm, 0.5)
+        assertEquals(131.0, result.detectedBpm, 0.5)
+        for ((times, interior) in listOf(
+            first to 0L..19000L, change to 23000L..43000L, last to 47000L..64999L
+        )) {
+            alignment(times.filter { it.toLong() in interior }, result.beatsMs.filter { it in interior }, 15)
+        }
+    }
+
+    @Test fun sustainedFourThirdsChangePreservesTheDominantTempoCluster() {
+        val times = clicks(0, 20000, 120) + clicks(20000, 50000, 160) + clicks(50000, 67000, 118)
+        val result = analyzer.analyzePcm(render(times, 67), rate)
+        assertEquals(3, result.tempoSegments.size)
+        val (a, b, c) = result.tempoSegments
+        assertEquals(120.0, a.bpm, 0.5)
+        assertEquals(160.0, b.bpm, 0.5)
+        assertEquals(118.0, c.bpm, 0.5)
+        assertEquals(120.0, result.detectedBpm, 0.5)
+    }
+
+    @Test fun sustainedThreeToTwoChangesDoNotLockToASharedSubharmonic() {
+        for (bpm in listOf(80, 180)) {
+            val times = clicks(0, 15000, 120) + clicks(15000, 30000, bpm)
+            val result = analyzer.analyzePcm(render(times, 30), rate)
+            assertEquals(2, result.tempoSegments.size)
+            val (a, b) = result.tempoSegments
+            assertEquals(120.0, a.bpm, 0.5)
+            assertEquals(bpm.toDouble(), b.bpm, 0.5)
+            assertEquals(15000.0, b.startMs.toDouble(), 50.0)
+            alignment(times, result.beatsMs, 15)
+        }
+    }
+
+    private fun interiorChange(bpm: Int, seconds: Int) {
+        val end = 20000 + seconds * 1000
+        val times = clicks(0, 20000, 120) + clicks(20000, end, bpm) + clicks(end, end + 20000, 120)
+        val result = analyzer.analyzePcm(render(times, 40 + seconds), rate)
+        assertEquals(3, result.tempoSegments.size)
+        val (a, b, c) = result.tempoSegments
+        assertEquals(120.0, a.bpm, 0.5)
+        assertEquals(bpm.toDouble(), b.bpm, 0.5)
+        assertEquals(120.0, c.bpm, 0.5)
+        assertEquals(20000.0, b.startMs.toDouble(), 50.0)
+        assertEquals(end.toDouble(), c.startMs.toDouble(), 50.0)
+        assertEquals(120.0, result.detectedBpm, 0.5)
+    }
+
+    @Test fun sustainedThreeToTwoIslandSurvivesBothTransitions() = interiorChange(180, 20)
+
+    @Test fun twelveSecondIslandSurvivesBothTransitions() = interiorChange(150, 12)
 
     @Test fun steadyThroughSilentBridgeAndDoubleTimeHats() {
         val times = clicks(173, 40000, 128)
