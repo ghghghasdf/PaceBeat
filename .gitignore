@@ -1,0 +1,23 @@
+# Build outputs
+build/
+app/build/
+.gradle/
+.kotlin/
+.cxx/
+captures/
+
+# Local environment & IDE
+local.properties
+.idea/
+*.iml
+*.hprof
+.DS_Store
+
+# Signing keys & build artifacts
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Local agent workspace metadata
+.mixdog/

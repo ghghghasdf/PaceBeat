@@ -1,0 +1,432 @@
+package com.pacebeat.app.audio
+
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.audio.AudioProcessingPipeline
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioSink
+import com.google.common.collect.ImmutableList
+import com.pacebeat.app.domain.contract.BpmMatchCalculator
+import com.pacebeat.app.domain.contract.LibraryStore
+import com.pacebeat.app.domain.contract.SettingsStore
+import com.pacebeat.app.domain.model.AccentPattern
+import com.pacebeat.app.domain.model.AppSettings
+import com.pacebeat.app.domain.model.BpmMatchComputation
+import com.pacebeat.app.domain.model.MetronomeConfig
+import com.pacebeat.app.domain.model.MetronomeSound
+import com.pacebeat.app.domain.model.MetronomeTick
+import com.pacebeat.app.domain.model.SpeedMatchMode
+import com.pacebeat.app.domain.model.TempoSegment
+import com.pacebeat.app.domain.model.Track
+import com.pacebeat.app.domain.model.TrackSourceType
+import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(UnstableApi::class)
+class MetronomeAudioProcessorTest {
+    private val config = MetronomeConfig(songVolume = 1f, metronomeVolume = 1f)
+
+    private fun processor(
+        settings: MetronomeConfig,
+        channels: Int = 1,
+        encoding: Int = C.ENCODING_PCM_16BIT
+    ) = MetronomeAudioProcessor().apply {
+        updateConfig(settings)
+        configure(AudioProcessor.AudioFormat(48_000, channels, encoding))
+        flush(AudioProcessor.StreamMetadata.DEFAULT)
+    }
+
+    private fun samples(
+        processor: MetronomeAudioProcessor,
+        frames: Int,
+        channels: Int = 1,
+        music: Short = 0
+    ): ShortArray {
+        val count = frames * channels
+        val input = ByteBuffer.allocateDirect(count * 2).order(ByteOrder.nativeOrder())
+        repeat(count) { input.putShort(music) }
+        input.flip()
+        processor.queueInput(input)
+        assertFalse(input.hasRemaining())
+        val output = processor.output
+        assertEquals(count * 2, output.remaining())
+        return ShortArray(count) { output.short }
+    }
+
+    @Test
+    fun silentStereoStartsOnBothBeatFramesAcrossBuffers() {
+        val p = processor(config.copy(ticks = listOf(
+            MetronomeTick(500_000, true, 0), MetronomeTick(1_000_000, true, 1)
+        )), channels = 2)
+        val pcm = samples(p, 23_999, 2) + samples(p, 24_001, 2) + samples(p, 10, 2)
+        assertTrue((0 until 24_000 * 2).all { pcm[it] == 0.toShort() })
+        for (frame in listOf(24_000, 48_000)) {
+            val start = (frame - 2..frame + 1).first { pcm[2 * it] != 0.toShort() }
+            assertTrue(abs(start - frame) <= 1)
+        }
+        assertTrue((pcm.indices step 2).all { pcm[it] == pcm[it + 1] })
+    }
+
+    @Test
+    fun speedScalesTickPositionButNotItsWaveform() {
+        val outputs = listOf(1.5f to 19_200, 0.75f to 38_400).map { (speed, expected) ->
+            val p = processor(config.copy(ticks = listOf(MetronomeTick(600_000, true, 0))))
+            PaceBeatAudioProcessorChain(p).applyPlaybackParameters(PlaybackParameters(speed, speed))
+            val pcm = samples(p, expected + 2_000)
+            val start = pcm.indexOfFirst { it != 0.toShort() }
+            assertTrue("speed=$speed start=$start", abs(start - expected) <= 1)
+            pcm.copyOfRange(start, start + 1_800)
+        }
+        assertArrayEquals(outputs.first(), outputs.last())
+    }
+
+    @Test
+    fun drainingSonicAt750msPreservesTheNextBeatAtFrame8000() {
+        val chain = PaceBeatAudioProcessorChain()
+        chain.metronomeAudioProcessor.updateConfig(config.copy(ticks = listOf(
+            MetronomeTick(0, true, 0), MetronomeTick(1_000_000, true, 1)
+        )))
+        val pipeline = AudioProcessingPipeline(ImmutableList.copyOf(chain.audioProcessors))
+        pipeline.configure(AudioProcessor.AudioFormat(48_000, 1, C.ENCODING_PCM_16BIT))
+        pipeline.flush(AudioProcessor.StreamMetadata.DEFAULT)
+        chain.metronomeAudioProcessor.onAnchorMediaTimeUs(0)
+        val input = ByteBuffer.allocateDirect(36_000 * 2).order(ByteOrder.nativeOrder())
+        pipeline.queueInput(input)
+        assertFalse(input.hasRemaining())
+        pipeline.queueEndOfStream()
+        val before = pipeline.output
+        assertEquals(36_000 * 2, before.remaining())
+        before.position(before.limit())
+        assertTrue(pipeline.isEnded)
+
+        chain.applyPlaybackParameters(PlaybackParameters(1.5f, 1f))
+        pipeline.flush(AudioProcessor.StreamMetadata(0L))
+        input.rewind()
+        pipeline.queueInput(input)
+        val after = pipeline.output
+        assertTrue(after.remaining() > 8_000 * 2)
+        val start = (0 until after.remaining() / 2).indexOfFirst { after.getShort(it * 2) != 0.toShort() }
+        assertEquals(8_000, start)
+    }
+
+    @Test
+    fun variableTempoAppliesBeforeTheFirstBufferAtTheTrackRelativeBoundary() {
+        val schedule = TempoSchedule(
+            listOf(TempoSegment(0, 1_000, 120.0), TempoSegment(1_000, 2_000, 150.0)),
+            180, SpeedMatchMode.MATCH_180, false
+        ) { bpm, target, mode, locked ->
+            val speed = (target / bpm).toFloat()
+            BpmMatchComputation(bpm, bpm, 0, mode, speed, if (locked) 1f else speed, target)
+        }
+        val chain = PaceBeatAudioProcessorChain()
+        val changes = mutableListOf<PlaybackParameters>()
+        val atInput = mutableListOf<PlaybackParameters>()
+        val delegate = Proxy.newProxyInstance(
+            AudioSink::class.java.classLoader, arrayOf(AudioSink::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "getPlaybackParameters" -> changes.lastOrNull() ?: PlaybackParameters.DEFAULT
+                "setPlaybackParameters" -> changes.add(args[0] as PlaybackParameters)
+                "setOutputStreamOffsetUs" -> Unit
+                "handleBuffer" -> {
+                    atInput.add(changes.lastOrNull() ?: PlaybackParameters.DEFAULT)
+                    true
+                }
+                else -> error(method.name)
+            }
+        } as AudioSink
+        val sink = PaceBeatAudioSink(delegate, chain)
+        val offset = 10_000_000L
+        sink.setOutputStreamOffsetUs(offset)
+        PlaybackBridge.setTempoSchedule(schedule)
+        try {
+            val input = ByteBuffer.allocateDirect(2).order(ByteOrder.nativeOrder())
+            for (time in listOf(999_999L, 1_000_000L, 1_000_001L)) {
+                sink.handleBuffer(input, offset + time, 1)
+            }
+            val first = PlaybackParameters(1.5f, 1.5f)
+            val second = PlaybackParameters(1.2f, 1.2f)
+            assertEquals(listOf(first, second, second), atInput)
+            assertEquals(listOf(first, second), changes)
+            assertEquals(150.0, PlaybackBridge.activeTempo.value!!.bpm, 0.0)
+        } finally {
+            PlaybackBridge.setTempoSchedule(null)
+        }
+    }
+
+    @Test
+    fun match90SubdivisionIsQuieterAndLowerPitchedThanPrimary() {
+        val p = processor(config.copy(ticks = listOf(
+            MetronomeTick(0, true, 0), MetronomeTick(333_334, false, 1)
+        )))
+        val pcm = samples(p, 18_000)
+        val primary = pcm.copyOfRange(0, 2_000)
+        val secondary = pcm.copyOfRange(16_000, 18_000)
+        assertTrue(secondary.max() > 0)
+        assertTrue(primary.max() > secondary.max())
+        assertTrue(primary.indexOfFirst { it < 0 } < secondary.indexOfFirst { it < 0 })
+    }
+
+    @Test
+    fun pcm16GainsMixIndependentlyAndSaturateBothSigns() {
+        val grid = config.copy(ticks = listOf(MetronomeTick(0, true, 0)))
+        val click = samples(processor(grid), 100)
+        val scaled = samples(processor(grid.copy(songVolume = 0.25f, metronomeVolume = 0.5f)), 100, music = 8_000)
+        for (i in scaled.indices) {
+            assertEquals(2_000f + 0.5f * click[i], scaled[i].toFloat(), 1f)
+        }
+        assertEquals(Short.MAX_VALUE, samples(processor(grid), 100, music = 32_000).max())
+        assertEquals(Short.MIN_VALUE, samples(processor(grid), 100, music = -32_000).min())
+    }
+
+    @Test
+    fun floatChannelsKeepMusicGainAndResumeAtCurrentGridWithoutReconfiguring() {
+        val grid = config.copy(songVolume = 0.5f, ticks = listOf(
+            MetronomeTick(0, true, 0), MetronomeTick(10_000, true, 1)
+        ))
+        val p = processor(grid.copy(enabled = false), channels = 3, encoding = C.ENCODING_PCM_FLOAT)
+        assertTrue(p.isActive)
+        fun render(frames: Int): ByteBuffer {
+            val input = ByteBuffer.allocateDirect(frames * 12).order(ByteOrder.nativeOrder())
+            repeat(frames) { input.putFloat(-1f).putFloat(0f).putFloat(1f) }
+            input.flip()
+            p.queueInput(input)
+            return p.output
+        }
+        val music = render(480)
+        repeat(480) {
+            assertEquals(-0.5f, music.float, 0f)
+            assertEquals(0f, music.float, 0f)
+            assertEquals(0.5f, music.float, 0f)
+        }
+        p.updateConfig(grid.copy(accentPattern = AccentPattern.UNIFORM_180))
+        val mixed = render(200)
+        var clipped = false
+        repeat(200) {
+            val left = mixed.float
+            val click = mixed.float
+            val right = mixed.float
+            assertEquals((click - 0.5f).coerceAtLeast(-1f), left, 0.00001f)
+            assertEquals((click + 0.5f).coerceAtMost(1f), right, 0.00001f)
+            clipped = clipped || right == 1f
+        }
+        assertTrue(clipped)
+    }
+
+    @Test
+    fun forwardAndBackwardSeekClearVoicesAndRepositionTheCursor() {
+        val p = processor(config.copy(ticks = listOf(
+            MetronomeTick(0, true, 0), MetronomeTick(1_000_000, true, 1)
+        )))
+        val first = samples(p, 10)
+        p.onAnchorMediaTimeUs(900_000)
+        p.flush(AudioProcessor.StreamMetadata.DEFAULT)
+        assertEquals(4_800, samples(p, 5_000).indexOfFirst { it != 0.toShort() })
+        p.onAnchorMediaTimeUs(0)
+        assertArrayEquals(first, samples(p, 10))
+        p.onSeekFlush()
+        p.flush(AudioProcessor.StreamMetadata(750_000))
+        assertEquals(12_000, samples(p, 12_100).indexOfFirst { it != 0.toShort() })
+    }
+
+    @Test
+    fun overlappingClicksBothContributeToTheSameFrame() {
+        val tick = MetronomeTick(0, true, 0)
+        val grid = config.copy(metronomeVolume = 0.25f, ticks = listOf(tick))
+        val single = samples(processor(grid), 100)
+        val pair = samples(processor(grid.copy(ticks = listOf(tick, tick))), 100)
+        for (i in pair.indices) assertEquals(2f * single[i], pair[i].toFloat(), 1f)
+    }
+
+    @Test
+    fun everySoundAndAccentIsFiniteBoundedAndAudibleAtBothRates() {
+        for (sound in MetronomeSound.entries) {
+            for (rate in listOf(44_100, 48_000)) {
+                for (accent in MetronomeClickGenerator.Accent.entries) {
+                    val wave = MetronomeClickGenerator.generate(sound, rate, accent)
+                    assertTrue(wave.isNotEmpty() && wave.all { it in -1f..1f })
+                    assertTrue(wave.maxOf { abs(it) } > 0f)
+                    assertEquals(wave.size * 2, MetronomeClickGenerator.toPcm16(wave).size)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun uniformMatch90UsesTheSameClickForBeatAndSubdivision() {
+        val p = processor(config.copy(accentPattern = AccentPattern.UNIFORM_180, ticks = listOf(
+            MetronomeTick(0, true, 0), MetronomeTick(100_000, false, 1)
+        )))
+        val primary = samples(p, 4_800)
+        val secondary = samples(p, 4_800)
+        assertTrue(primary.max() > 0)
+        assertArrayEquals(primary, secondary)
+    }
+
+    @Test
+    fun trimmedFirstBeatKeepsTheOriginalMusicalDownbeats() {
+        val ticks = List(4) { MetronomeTick(it * 100_000L, true, it + 1) }
+        fun peaks(pattern: AccentPattern): List<Short> {
+            val p = processor(config.copy(accentPattern = pattern, ticks = ticks))
+            return List(4) { samples(p, 4_800).max() }
+        }
+        val normal = peaks(AccentPattern.UNIFORM_180).first()
+        val two = peaks(AccentPattern.TWO_BEAT_LR)
+        val four = peaks(AccentPattern.FOUR_BEAT_ACCENT)
+        val strong = four.last()
+        assertTrue(strong > normal)
+        assertEquals(listOf(normal, strong, normal, strong), two)
+        assertEquals(listOf(normal, normal, normal, strong), four)
+    }
+
+    @Test
+    fun accentPatternsProduceUniformAlternatingAndDownbeatPeaks() {
+        val grid = config.copy(ticks = List(4) { MetronomeTick(it * 100_000L, true, it) })
+        for (pattern in AccentPattern.entries) {
+            val pcm = samples(processor(grid.copy(accentPattern = pattern)), 19_200)
+            val peaks = List(4) { i -> pcm.copyOfRange(i * 4_800, (i + 1) * 4_800).max() }
+            assertTrue(peaks.all { it > 0 })
+            when (pattern) {
+                AccentPattern.UNIFORM_180 -> assertTrue(peaks.all { it == peaks[0] })
+                AccentPattern.TWO_BEAT_LR -> {
+                    assertTrue(peaks[0] > peaks[1])
+                    assertEquals(peaks.take(2), peaks.drop(2))
+                }
+                AccentPattern.FOUR_BEAT_ACCENT -> {
+                    assertTrue(peaks[0] > peaks[1])
+                    assertTrue(peaks.drop(1).all { it == peaks[1] })
+                }
+            }
+        }
+    }
+}
+
+@kotlin.OptIn(ExperimentalCoroutinesApi::class)
+class PlaybackQueueTest {
+    private inline fun <reified T> unused(): T = Proxy.newProxyInstance(
+        T::class.java.classLoader, arrayOf(T::class.java)
+    ) { _, method, _ -> error("Unexpected call to ${method.name}") } as T
+
+    @Test
+    fun deletedEntriesAreSkippedBeforeAndAfterTheLibraryEmission() = runTest {
+        val queue = listOf("A", "B", "C", "D", "E").map {
+            Track(it, it, "", TrackSourceType.LOCAL, it)
+        }
+        val tracks = MutableStateFlow(queue)
+        val attempts = mutableListOf<String>()
+        val library = object : LibraryStore by unused<LibraryStore>() {
+            override val allTracks = tracks
+            override suspend fun getTrackById(trackId: String) =
+                tracks.value.firstOrNull { it.id == trackId && it.id != "C" }
+
+            override suspend fun ensureTrackReady(trackId: String): Result<Track> {
+                attempts.add(trackId)
+                if (getTrackById(trackId) == null) return Result.failure(IllegalStateException("deleted"))
+                awaitCancellation()
+            }
+        }
+        val settings = object : SettingsStore by unused<SettingsStore>() {
+            override val settings = flowOf(AppSettings())
+        }
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+        }
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val manager = PlaybackManager(context, settings, library, unused<BpmMatchCalculator>(), backgroundScope)
+            manager.playTracks(queue, 0)
+            runCurrent()
+            val updated = queue.first().copy(beatOffsetMs = 10)
+            tracks.value = listOf(updated) + queue.drop(2)
+            runCurrent()
+            assertEquals(tracks.value, manager.state.value.queue)
+            assertEquals(updated, manager.state.value.currentTrack)
+            manager.skipNext()
+            runCurrent()
+            assertEquals(listOf("A", "C", "D"), attempts)
+            assertEquals("D", manager.state.value.currentTrack?.id)
+            assertEquals(1, manager.state.value.currentIndex)
+            tracks.value = listOf(updated, queue.last())
+            runCurrent()
+            assertEquals("E", manager.state.value.currentTrack?.id)
+            tracks.value = emptyList()
+            runCurrent()
+            assertTrue(manager.state.value.queue.isEmpty())
+            assertEquals(-1, manager.state.value.currentIndex)
+            assertFalse(manager.state.value.isBuffering)
+            assertEquals(null, manager.state.value.errorMessage)
+        } finally {
+            backgroundScope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun deletingFinalActiveTrackStopsWhenRepeatOffAndWrapsWhenRepeatAll() = runTest {
+        val queue = listOf("A", "B").map { Track(it, it, "", TrackSourceType.LOCAL, it) }
+        val tracks = MutableStateFlow(queue)
+        val library = object : LibraryStore by unused<LibraryStore>() {
+            override val allTracks = tracks
+            override suspend fun getTrackById(trackId: String) = tracks.value.firstOrNull { it.id == trackId }
+            override suspend fun ensureTrackReady(trackId: String): Result<Track> = awaitCancellation()
+        }
+        val settings = object : SettingsStore by unused<SettingsStore>() {
+            override val settings = flowOf(AppSettings())
+        }
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+        }
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val manager = PlaybackManager(context, settings, library, unused<BpmMatchCalculator>(), backgroundScope)
+            manager.playTracks(queue, 1)
+            runCurrent()
+            assertEquals("B", manager.state.value.currentTrack?.id)
+
+            // Repeat OFF: deleting final active track B stops cleanly without wrapping to A.
+            tracks.value = listOf(queue.first())
+            runCurrent()
+            assertEquals(null, manager.state.value.currentTrack)
+            assertEquals(-1, manager.state.value.currentIndex)
+            assertFalse(manager.state.value.isBuffering)
+
+            // Repeat ALL: deleting final active track B wraps to A.
+            tracks.value = queue
+            manager.cycleRepeatMode()
+            manager.playTracks(queue, 1)
+            runCurrent()
+            assertEquals("B", manager.state.value.currentTrack?.id)
+            tracks.value = listOf(queue.first())
+            runCurrent()
+            assertEquals("A", manager.state.value.currentTrack?.id)
+            assertEquals(0, manager.state.value.currentIndex)
+        } finally {
+            backgroundScope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+}

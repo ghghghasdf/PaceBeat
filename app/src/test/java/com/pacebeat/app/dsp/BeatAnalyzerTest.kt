@@ -1,0 +1,157 @@
+package com.pacebeat.app.dsp
+
+import com.pacebeat.app.domain.bpm.BpmMatcher
+import com.pacebeat.app.domain.model.SpeedMatchMode
+import com.pacebeat.app.domain.model.TempoSegment
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BeatAnalyzerTest {
+    private val rate = 22050
+    private val analyzer = BeatAnalyzer()
+
+    private fun clicks(start: Int, end: Int, bpm: Int) =
+        generateSequence(0) { it + 1 }.map { start + it * 60000.0 / bpm }.takeWhile { it < end }.toList()
+
+    private fun render(times: List<Double>, seconds: Int): FloatArray {
+        val samples = FloatArray(rate * seconds)
+        times.forEachIndexed { beat, ms ->
+            val start = (ms * rate / 1000).roundToInt()
+            val accent = if (beat % 4 == 0) 1.0 else 0.72
+            for (i in 0 until minOf(rate / 12, samples.size - start)) {
+                val t = i.toDouble() / rate
+                samples[start + i] = (accent * (0.5 * exp(-60 * t) * sin(2 * PI * 105 * t) +
+                    0.45 * exp(-320 * t) * sin(2 * PI * 1900 * t))).toFloat()
+            }
+        }
+        return samples
+    }
+
+    private fun alignment(expected: List<Double>, actual: List<Long>, tolerance: Int) {
+        assertEquals(expected.size, actual.size)
+        expected.forEachIndexed { i, time ->
+            assertEquals("beat $i", time, actual[i].toDouble(), tolerance.toDouble())
+        }
+    }
+
+    private fun steady(bpm: Int) {
+        val times = clicks(173, 20000, bpm)
+        val result = analyzer.analyzePcm(render(times, 20), rate)
+        assertFalse(result.isVariableTempo)
+        assertTrue(result.tempoVariancePercent < 2.5)
+        assertEquals(bpm.toDouble(), result.detectedBpm, 0.5)
+        assertEquals(listOf(TempoSegment(0, 20000, result.detectedBpm)), result.tempoSegments)
+        alignment(times, result.beatsMs, 15)
+    }
+
+    @Test fun steady95() = steady(95)
+    @Test fun steady128() = steady(128)
+    @Test fun steady172() = steady(172)
+
+    @Test fun exactOctaveBoundariesPlayAtOriginalSpeed() {
+        for (bpm in listOf(90, 180)) {
+            val result = analyzer.analyzePcm(render(clicks(0, 20000, bpm), 20), rate)
+            val match = BpmMatcher().computeMatch(result.detectedBpm, 180, SpeedMatchMode.MATCH_180, true)
+            assertEquals(bpm.toDouble(), result.detectedBpm, 0.01)
+            assertEquals(1f, match.speed, 0.001f)
+        }
+    }
+
+    @Test fun belowThresholdVariationKeepsSingleFixedGrid() {
+        for (bpm in listOf(122, 124, 125)) {
+            val times = clicks(0, 15000, 120) + clicks(15000, 30000, bpm)
+            val result = analyzer.analyzePcm(render(times, 30), rate)
+            assertTrue(result.tempoVariancePercent < 2.5)
+            assertFalse(result.isVariableTempo)
+            assertEquals(1, result.tempoSegments.size)
+            val intervals = result.beatsMs.zipWithNext { a, b -> b - a }
+            assertTrue(intervals.max() - intervals.min() <= 1)
+        }
+    }
+
+    @Test fun tracksAbruptTempoChange() {
+        val slow = clicks(0, 15000, 120)
+        val fast = clicks(15000, 30000, 150)
+        val result = analyzer.analyzePcm(render(slow + fast, 30), rate)
+        assertTrue(result.isVariableTempo)
+        assertEquals(2, result.tempoSegments.size)
+        val (a, b) = result.tempoSegments
+        assertEquals(0L, a.startMs)
+        assertEquals(a.endMs, b.startMs)
+        assertEquals(15000.0, b.startMs.toDouble(), 1500.0)
+        assertEquals(30000L, b.endMs)
+        assertTrue(result.tempoVariancePercent >= 2.5)
+        assertEquals(120.0, a.bpm, 0.5)
+        assertEquals(150.0, b.bpm, 0.5)
+        alignment(slow, result.beatsMs.filter { it < 14950 }, 15)
+        alignment(fast, result.beatsMs.filter { it >= 14950 }, 15)
+        assertTrue(result.beatsMs.any { abs(it - 15000) <= 20 })
+    }
+
+    @Test fun refinesOctaveCrossingTransitionBoundaryToTransitionBeat() {
+        val first = clicks(0, 16000, 150)
+        val second = clicks(16000, 32000, 192)
+        val result = analyzer.analyzePcm(render(first + second, 32), rate)
+        assertTrue(result.isVariableTempo)
+        assertEquals(2, result.tempoSegments.size)
+        val (a, b) = result.tempoSegments
+        assertEquals(150.0, a.bpm, 0.5)
+        assertEquals(192.0, b.bpm, 0.5)
+        assertEquals(16000.0, b.startMs.toDouble(), 50.0)
+        val track = com.pacebeat.app.domain.model.Track(
+            "t", "t", "", com.pacebeat.app.domain.model.TrackSourceType.LOCAL, "t",
+            durationMs = result.durationMs, detectedBpm = result.detectedBpm,
+            isVariableTempo = result.isVariableTempo, beatsMs = result.beatsMs,
+            tempoSegments = result.tempoSegments
+        )
+        val matcher = BpmMatcher()
+        val ticks = matcher.buildMetronomeTicks(track, 180, SpeedMatchMode.MATCH_180)
+        val speedA = matcher.computeMatch(a.bpm, 180, SpeedMatchMode.MATCH_180, true).speed.toDouble()
+        val speedB = matcher.computeMatch(b.bpm, 180, SpeedMatchMode.MATCH_180, true).speed.toDouble()
+        fun playoutMs(ms: Double): Double =
+            if (ms <= b.startMs) ms / speedA else b.startMs / speedA + (ms - b.startMs) / speedB
+        val nearTransition = ticks.map { it.mediaTimeUs / 1000.0 }
+            .filter { it in 14000.0..18000.0 }
+            .zipWithNext { t0, t1 -> playoutMs(t1) - playoutMs(t0) }
+        assertTrue(nearTransition.isNotEmpty())
+        nearTransition.forEach { dt ->
+            assertEquals("playout cadence near transition", 333.33, dt, 20.0)
+        }
+    }
+
+    @Test fun streamingMatchesBulkEvenWhenChunksSplitOnsets() {
+        val samples = render(clicks(0, 15000, 120) + clicks(15000, 30000, 150), 30)
+        val session = analyzer.StreamingSession(rate)
+        for (i in samples.indices step 997) {
+            session.append(samples.copyOfRange(i, minOf(samples.size, i + 997)))
+        }
+        assertEquals(analyzer.analyzePcm(samples, rate), session.finish())
+    }
+
+    @Test fun streamingKeepsBeatsBeyondTwelveMinutes() {
+        val session = analyzer.StreamingSession(rate)
+        val block = render(clicks(0, 10000, 150), 10)
+        repeat(75) { session.append(block) }
+        val result = session.finish()
+        assertEquals(750000L, result.durationMs)
+        assertEquals(750000L, result.tempoSegments.last().endMs)
+        assertEquals(150.0, result.detectedBpm, 0.5)
+        assertEquals(749600.0, result.beatsMs.last().toDouble(), 15.0)
+    }
+
+    @Test fun silenceAndShortInputHaveSafeTempo() {
+        for (samples in listOf(floatArrayOf(), floatArrayOf(1f), FloatArray(rate * 3))) {
+            val result = analyzer.analyzePcm(samples, rate)
+            assertEquals(120.0, result.detectedBpm, 0.0)
+            assertFalse(result.isVariableTempo)
+            assertEquals(0.0, result.tempoVariancePercent, 0.0)
+        }
+    }
+}
