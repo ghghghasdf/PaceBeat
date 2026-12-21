@@ -9,6 +9,7 @@ import com.pacebeat.app.data.youtube.TransientHttpException
 import com.pacebeat.app.data.youtube.collectPlaylistItems
 import com.pacebeat.app.data.youtube.rankAudioCandidates
 import com.pacebeat.app.data.youtube.replaceAudioFile
+import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.CountDownLatch
@@ -16,12 +17,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -237,6 +242,191 @@ class YouTubeDownloadReliabilityTest {
         val request = requests.single()
         assertTrue(request.header("User-Agent").orEmpty().startsWith("Mozilla/5.0"))
         assertEquals("ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7", request.header("Accept-Language"))
+    }
+
+    private data class Reply(
+        val code: Int,
+        val range: String?,
+        val body: ResponseBody,
+        val encodings: List<String> = emptyList()
+    )
+
+    private fun partial(range: String, audio: String) = Reply(206, range, audio.toResponseBody())
+
+    private fun rangedDownloader(
+        chunkSize: Long = 10L,
+        openOutput: (File) -> OutputStream = { it.outputStream() },
+        respond: (Call) -> Reply
+    ): AudioCacheDownloader {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            requests += chain.request()
+            val reply = respond(chain.call())
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(reply.code).message("offline")
+                .apply {
+                    reply.range?.let { header("Content-Range", it) }
+                    reply.encodings.forEach { addHeader("Content-Encoding", it) }
+                }
+                .body(reply.body).build()
+        }.build()
+        return AudioCacheDownloader(client, chunkSizeBytes = chunkSize, openOutput = openOutput) { delays += it }
+    }
+
+    @Test fun encodedResponsesNeverWriteOrReplaceAudioBeforeIdentityFallback() = runBlocking {
+        val target = folder.newFile("track.m4a")
+        for (code in listOf(200, 206)) {
+            for (encodings in listOf(listOf("gzip"), listOf("gzip, identity"), listOf("gzip", "identity"))) {
+                target.writeText("original")
+                val cache = rangedDownloader(openOutput = { temp ->
+                    assertEquals(0L, temp.length())
+                    temp.outputStream()
+                }) { call ->
+                    if (call.request().url.toString() == first.url) {
+                        Reply(code, if (code == 206) "bytes 0-4/5" else null, "wrong".toResponseBody(), encodings)
+                    } else {
+                        assertEquals("original", target.readText())
+                        partial("bytes 0-4/5", "fresh").copy(encodings = listOf("Identity"))
+                    }
+                }
+                val result = cache.save(folder.root, "track") { listOf(first, second) }
+                assertEquals("fresh", result.readText())
+            }
+        }
+        assertTrue(requests.all { it.header("Accept-Encoding") == "identity" })
+        assertTrue(delays.isEmpty())
+    }
+
+    @Test fun oversizedUnknownLengthChunkStopsBeforeExcessWriteAndFallsBack() = runBlocking {
+        val cache = rangedDownloader(openOutput = { temp ->
+            assertTrue(temp.length() <= 5L)
+            temp.outputStream()
+        }) { call ->
+            if (call.request().url.toString() == first.url) {
+                Reply(206, "bytes 0-4/5", Buffer().writeUtf8("excess").asResponseBody(contentLength = -1L))
+            } else {
+                partial("bytes 0-4/5", "fresh")
+            }
+        }
+        val result = cache.save(folder.root, "track") { listOf(first, second) }
+        assertEquals(listOf(first.url, second.url), requests.map { it.url.toString() })
+        assertEquals("fresh", result.readText())
+        assertTrue(delays.isEmpty())
+    }
+
+    @Test fun sequentialRangesAssembleAudioAndClampLastRequest() = runBlocking {
+        val cache = rangedDownloader {
+            when (requests.size) {
+                1 -> partial("bytes 0-9/25", "abcdefghij")
+                2 -> partial("bytes 10-19/25", "klmnopqrst")
+                3 -> partial("bytes 20-24/25", "uvwxy")
+                else -> error("Unexpected extra request")
+            }
+        }
+        val result = cache.save(folder.root, "track") { listOf(first) }
+        assertEquals(listOf("bytes=0-9", "bytes=10-19", "bytes=20-24"), requests.map { it.header("Range") })
+        assertEquals("abcdefghijklmnopqrstuvwxy", result.readText())
+    }
+
+    @Test fun serverClampedSmallFileNeedsOnlyOneRequest() = runBlocking {
+        val cache = rangedDownloader { partial("Bytes  0 - 4 / 5", "audio") }
+        val result = cache.save(folder.root, "track") { listOf(first) }
+        assertEquals("bytes=0-9", requests.single().header("Range"))
+        assertEquals("audio", result.readText())
+    }
+
+    @Test fun expiredSecondRangeRestartsNextCandidateFromZero() = runBlocking {
+        val cache = rangedDownloader {
+            when (requests.size) {
+                1 -> partial("bytes 0-9/15", "discard-me")
+                2 -> Reply(403, null, "".toResponseBody())
+                3 -> partial("bytes 0-4/5", "fresh")
+                else -> error("Unexpected extra request")
+            }
+        }
+        val result = cache.save(folder.root, "track") { listOf(first, second) }
+        assertEquals(listOf(first.url, first.url, second.url), requests.map { it.url.toString() })
+        assertEquals(listOf("bytes=0-9", "bytes=10-14", "bytes=0-9"), requests.map { it.header("Range") })
+        assertEquals("fresh", result.readText())
+        assertTrue(delays.isEmpty())
+    }
+
+    @Test fun invalidSecondRangeNeverReplacesExistingAudio() {
+        val target = folder.newFile("track.m4a").apply { writeText("original") }
+        val invalid = mapOf<String, () -> Reply>(
+            "wrong start" to { partial("bytes 4-8/10", "fghij") },
+            "changed total" to { partial("bytes 5-9/11", "fghij") },
+            "invalid total" to { partial("bytes 5-9/9", "fghij") },
+            "malformed header" to { partial("bytes 5-9/10 extra", "fghij") },
+            "full response" to { Reply(200, null, "abcdefghij".toResponseBody()) },
+            "wrong length" to { partial("bytes 5-9/10", "fghi") },
+            "truncated body" to { Reply(206, "bytes 5-9/10", Buffer().writeUtf8("fghi").asResponseBody()) }
+        )
+        for ((reason, reply) in invalid) {
+            val cache = rangedDownloader(5L) { call ->
+                if (call.request().header("Range") == "bytes=0-4") partial("bytes 0-4/10", "abcde") else reply()
+            }
+            assertThrows(reason, IOException::class.java) {
+                runBlocking { cache.save(folder.root, "track") { listOf(first) } }
+            }
+            assertEquals(reason, "original", target.readText())
+            assertFalse(reason, folder.root.resolve("track.part").exists())
+        }
+    }
+
+    @Test fun unknownTotalEndsOnShortChunk() = runBlocking {
+        val cache = rangedDownloader(3L) {
+            if (requests.size == 1) partial("bytes 0-2/*", "aud") else partial("bytes 3-4/*", "io")
+        }
+        val result = cache.save(folder.root, "track") { listOf(first) }
+        assertEquals("audio", result.readText())
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun unknownTotalEndsOnMatchingUnsatisfiedRange() = runBlocking {
+        val cache = rangedDownloader(5L) {
+            if (requests.size == 1) partial("bytes 0-4/*", "audio") else Reply(416, "bytes */5", "".toResponseBody())
+        }
+        val result = cache.save(folder.root, "track") { listOf(first) }
+        assertEquals("audio", result.readText())
+        assertEquals(listOf("bytes=0-4", "bytes=5-9"), requests.map { it.header("Range") })
+    }
+
+    @Test fun mismatchedUnsatisfiedRangeFailsWithoutRetry() {
+        val cache = rangedDownloader(5L) {
+            if (requests.size == 1) partial("bytes 0-4/*", "audio") else Reply(416, "bytes */6", "".toResponseBody())
+        }
+        assertThrows(IOException::class.java) {
+            runBlocking { cache.save(folder.root, "track") { listOf(first, second) } }
+        }
+        assertEquals(2, requests.size)
+        assertFalse(folder.root.resolve("track.m4a").exists())
+        assertFalse(folder.root.resolve("track.part").exists())
+    }
+
+    @Test fun cancellingSecondChunkImmediatelyAbortsCallAndRemovesPartialFile() = runBlocking {
+        val started = CompletableDeferred<Call>()
+        val release = CountDownLatch(1)
+        val cache = rangedDownloader(5L) { call ->
+            if (requests.size == 1) partial("bytes 0-4/10", "abcde") else {
+                started.complete(call)
+                release.await()
+                throw IOException("interrupted")
+            }
+        }
+        val job = launch { cache.save(folder.root, "track") { listOf(first, second) } }
+        try {
+            val call = withTimeout(10_000L) { started.await() }
+            assertEquals("bytes=5-9", call.request().header("Range"))
+            job.cancel()
+            assertTrue(call.isCanceled())
+        } finally {
+            release.countDown()
+            job.join()
+        }
+        assertTrue(job.isCancelled)
+        assertEquals(2, requests.size)
+        assertFalse(folder.root.resolve("track.part").exists())
+        assertFalse(folder.root.resolve("track.m4a").exists())
     }
 
     @Test fun continuationHttp400JsonRejectsIncompleteSnapshot() {

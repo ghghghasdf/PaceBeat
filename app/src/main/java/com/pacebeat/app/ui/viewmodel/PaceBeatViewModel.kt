@@ -1,5 +1,6 @@
 package com.pacebeat.app.ui.viewmodel
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -19,7 +20,8 @@ class PaceBeatViewModel(
     private val libraryStore: LibraryStore,
     playbackController: PlaybackController,
     private val bpmCalculator: BpmMatchCalculator,
-    private val appUpdater: AppUpdater
+    private val appUpdater: AppUpdater,
+    private val diagnosticContext: Context? = null
 ) : ViewModel(), PlaybackController by playbackController {
     val settings = settingsStore.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
     val playlistsWithTracks = libraryStore.playlistsWithTracks
@@ -73,7 +75,8 @@ class PaceBeatViewModel(
         appVersion = currentVersionName,
         settings = settings.value,
         playback = playbackState.value,
-        allTracks = allTracks.value
+        allTracks = allTracks.value,
+        context = diagnosticContext
     )
 
     fun checkForUpdates() = appUpdater.checkForUpdates()
@@ -189,12 +192,15 @@ class PaceBeatViewModel(
         private val libraryStore: LibraryStore,
         private val playbackController: PlaybackController,
         private val bpmCalculator: BpmMatchCalculator,
-        private val appUpdater: AppUpdater
+        private val appUpdater: AppUpdater,
+        private val diagnosticContext: Context? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(PaceBeatViewModel::class.java))
-            return PaceBeatViewModel(settingsStore, libraryStore, playbackController, bpmCalculator, appUpdater) as T
+            return PaceBeatViewModel(
+                settingsStore, libraryStore, playbackController, bpmCalculator, appUpdater, diagnosticContext
+            ) as T
         }
     }
 }

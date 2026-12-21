@@ -20,6 +20,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.ListExtractor.InfoItemsPage
 import org.schabi.newpipe.extractor.MediaFormat
@@ -218,8 +219,28 @@ internal fun replaceAudioFile(temp: File, target: File) {
     }
 }
 
+private const val DEFAULT_CHUNK_SIZE_BYTES = 1_048_576L
+private val contentRangePattern = Regex("""bytes\s+(\d+)\s*-\s*(\d+)\s*/\s*(\d+|\*)""", RegexOption.IGNORE_CASE)
+private val unsatisfiedRangePattern = Regex("""bytes\s+\*\s*/\s*(\d+)""", RegexOption.IGNORE_CASE)
+
+internal data class ContentRange(val start: Long, val end: Long, val total: Long?)
+
+internal fun parseContentRange(header: String?): ContentRange? {
+    val match = contentRangePattern.matchEntire(header.orEmpty().trim()) ?: return null
+    val (start, end, total) = match.destructured
+    return ContentRange(
+        start.toLongOrNull() ?: return null,
+        end.toLongOrNull() ?: return null,
+        if (total == "*") null else total.toLongOrNull() ?: return null
+    )
+}
+
+private fun parseUnsatisfiedTotal(header: String?): Long? =
+    unsatisfiedRangePattern.matchEntire(header.orEmpty().trim())?.groupValues?.get(1)?.toLongOrNull()
+
 internal class AudioCacheDownloader(
     private val client: OkHttpClient,
+    private val chunkSizeBytes: Long = DEFAULT_CHUNK_SIZE_BYTES,
     private val openOutput: (File) -> OutputStream = { it.outputStream() },
     private val backoff: suspend (Long) -> Unit = { delay(it) }
 ) {
@@ -260,7 +281,8 @@ internal class AudioCacheDownloader(
                     }
                     check(streams.isNotEmpty()) { "다운로드할 수 있는 오디오가 없습니다." }
                     for ((index, stream) in streams.withIndex()) {
-                        try {
+                        val started = System.nanoTime()
+                        val (bytes, chunks) = try {
                             download(stream.url, temp)
                         } catch (e: LocalStorageException) {
                             currentCoroutineContext().ensureActive()
@@ -274,6 +296,8 @@ internal class AudioCacheDownloader(
                         currentCoroutineContext().ensureActive()
                         val target = File(targetDir, "$fileId.${stream.suffix}")
                         replaceAudioFile(temp, target)
+                        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+                        DiagnosticLog.record("YouTube", "ok ${stream.suffix} ${stream.kbps}kbps ${bytes / 1024}KB chunks=$chunks ${elapsedMs}ms")
                         return@withContext target
                     }
                 }
@@ -283,36 +307,98 @@ internal class AudioCacheDownloader(
             }
         }
 
-    private suspend fun download(url: String, temp: File) = OkHttpDownloader.runCancellable { scope ->
-        val call = client.newCall(Request.Builder().url(url)
+    private data class Download(val bytes: Long, val chunks: Int)
+
+    private suspend fun download(url: String, temp: File): Download {
+        val request = Request.Builder().url(url)
             .header("User-Agent", OkHttpDownloader.USER_AGENT)
             .header("Accept-Language", "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")
-            .build())
-        scope.register(call)
+            .header("Accept-Encoding", "identity")
+        val buffer = ByteArray(65_536)
+        var offset = 0L
+        var expectedTotal: Long? = null
+        var chunks = 0
+        val output = localStorage { openOutput(temp) }
         try {
-            call.execute().use { response ->
-                if (response.code == 429) throw ReCaptchaException("요청이 너무 많습니다.", response.request.url.host)
-                if (!response.isSuccessful) throw HttpFailure(response.code)
-                val body = response.body ?: throw IOException("오디오 응답이 없습니다.")
-                val input = body.byteStream()
-                val output = localStorage { openOutput(temp) }
-                try {
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        localStorage { output.write(buffer, 0, count) }
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val rangeEnd = minOf(offset + chunkSizeBytes - 1, (expectedTotal ?: Long.MAX_VALUE) - 1)
+                val call = client.newCall(request.header("Range", "bytes=$offset-$rangeEnd").build())
+                val complete = OkHttpDownloader.runCancellable { scope ->
+                    scope.register(call)
+                    try {
+                        call.execute().use { response ->
+                            val header = response.header("Content-Range")
+                            when (response.code) {
+                                429 -> throw ReCaptchaException("요청이 너무 많습니다.", response.request.url.host)
+                                416 -> {
+                                    if (offset > 0 && expectedTotal == null && parseUnsatisfiedTotal(header) == offset) {
+                                        return@use true
+                                    }
+                                    throw HttpFailure(416)
+                                }
+                                200 -> if (offset != 0L) throw IOException("예상치 못한 전체 응답입니다.")
+                                206 -> Unit
+                                else -> throw HttpFailure(response.code)
+                            }
+                            val encodings = response.headers("Content-Encoding").flatMap { it.split(',') }
+                            if (!(encodings.size == 1 && encodings.single().isBlank()) &&
+                                encodings.any { !it.trim().equals("identity", ignoreCase = true) }) {
+                                throw IOException("압축된 오디오 응답은 지원하지 않습니다.")
+                            }
+                            val body = response.body ?: throw IOException("오디오 응답이 없습니다.")
+                            if (response.code == 200) {
+                                offset = copyBody(body, output, buffer, body.contentLength())
+                                chunks = 1
+                                return@use true
+                            }
+                            val (start, end, total) = parseContentRange(header)
+                                ?: throw IOException("오디오 구간 응답이 올바르지 않습니다.")
+                            if (start != offset || end !in start..rangeEnd ||
+                                (total != null && (total <= end || (expectedTotal != null && total != expectedTotal)))) {
+                                throw IOException("오디오 구간 응답이 올바르지 않습니다.")
+                            }
+                            if (total != null) expectedTotal = total
+                            val written = copyBody(body, output, buffer, end - start + 1)
+                            offset += written
+                            chunks++
+                            expectedTotal?.let { offset >= it } ?: (end < rangeEnd)
+                        }
+                    } finally {
+                        scope.unregister(call)
                     }
-                    localStorage { output.flush() }
-                } finally {
-                    localStorage { output.close() }
                 }
-                if (temp.length() == 0L || (body.contentLength() >= 0 && temp.length() != body.contentLength())) {
-                    throw IOException("오디오 다운로드가 완료되지 않았습니다.")
-                }
+                if (complete) break
             }
+            localStorage { output.flush() }
         } finally {
-            scope.unregister(call)
+            localStorage { output.close() }
         }
+        val bytes = temp.length()
+        if (bytes <= 0L || bytes != offset || (expectedTotal != null && bytes != expectedTotal)) {
+            throw IOException("오디오 다운로드가 완료되지 않았습니다.")
+        }
+        return Download(bytes, chunks)
+    }
+
+    private fun copyBody(body: ResponseBody, output: OutputStream, buffer: ByteArray, expected: Long): Long {
+        if (body.contentLength() >= 0 && body.contentLength() != expected) {
+            throw IOException("오디오 구간 길이가 올바르지 않습니다.")
+        }
+        val input = body.byteStream()
+        var written = 0L
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (expected >= 0 && count.toLong() > expected - written) {
+                throw IOException("오디오 구간 길이가 예상보다 큽니다.")
+            }
+            localStorage { output.write(buffer, 0, count) }
+            written += count
+        }
+        if (written == 0L || (expected >= 0 && written != expected)) {
+            throw IOException("오디오 구간 다운로드가 완료되지 않았습니다.")
+        }
+        return written
     }
 }

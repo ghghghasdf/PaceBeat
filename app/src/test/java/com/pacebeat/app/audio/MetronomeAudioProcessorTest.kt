@@ -3,12 +3,16 @@ package com.pacebeat.app.audio
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.util.SparseBooleanArray
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.FlagSet
 import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.common.audio.AudioProcessingPipeline
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.BitmapLoader
@@ -30,6 +34,7 @@ import com.pacebeat.app.domain.model.MetronomeConfig
 import com.pacebeat.app.domain.model.MetronomeSound
 import com.pacebeat.app.domain.model.MetronomeTick
 import com.pacebeat.app.domain.model.PlaybackUiState
+import com.pacebeat.app.domain.model.RepeatMode
 import com.pacebeat.app.domain.model.TempoSegment
 import com.pacebeat.app.domain.model.Track
 import com.pacebeat.app.domain.model.TrackSourceType
@@ -44,6 +49,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -569,11 +575,259 @@ class MetronomeAudioProcessorTest {
     }
 }
 
+@OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackQueueTest {
     private inline fun <reified T> unused(): T = Proxy.newProxyInstance(
         T::class.java.classLoader, arrayOf(T::class.java)
     ) { _, method, _ -> error("Unexpected call to ${method.name}") } as T
+
+    private class QueuePlayer(unused: Player) : Player by unused {
+        val calls = mutableListOf<String>()
+        private lateinit var listener: Player.Listener
+        private var item: MediaItem? = null
+        private var state = Player.STATE_IDLE
+        private var ready = false
+        private var parameters = PlaybackParameters.DEFAULT
+
+        override fun addListener(listener: Player.Listener) { this.listener = listener }
+        override fun getCurrentMediaItem() = item
+        override fun getCurrentPosition() = 0L
+        override fun getDuration() = 60_000L
+        override fun getPlaybackState() = state
+        override fun getPlayWhenReady() = ready
+        override fun isPlaying() = ready && state == Player.STATE_READY
+        override fun getPlaybackParameters() = parameters
+        override fun setPlaybackParameters(playbackParameters: PlaybackParameters) { parameters = playbackParameters }
+        override fun release() = Unit
+
+        override fun setMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long) {
+            item = mediaItems.single()
+            calls += "setMediaItems ${item?.mediaId} $startIndex $startPositionMs"
+        }
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            ready = playWhenReady
+            calls += "playWhenReady $playWhenReady"
+        }
+
+        override fun prepare() {
+            state = Player.STATE_READY
+            calls += "prepare"
+        }
+
+        override fun pause() {
+            ready = false
+            calls += "pause"
+        }
+
+        override fun stop() { calls += "stop" }
+        override fun clearMediaItems() { calls += "clearMediaItems" }
+        override fun seekToDefaultPosition() { calls += "seekToDefaultPosition" }
+        override fun seekToDefaultPosition(mediaItemIndex: Int) { calls += "seekToDefaultPosition $mediaItemIndex" }
+        override fun seekTo(positionMs: Long) { calls += "seekTo $positionMs" }
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) { calls += "seekTo $mediaItemIndex $positionMs" }
+        override fun play() { calls += "play" }
+
+        fun end() {
+            state = Player.STATE_ENDED
+            // The mock Android jar's SparseBooleanArray never retains flags.
+            val flags = FlagSet::class.java.getDeclaredConstructor(SparseBooleanArray::class.java)
+                .apply { isAccessible = true }
+                .newInstance(object : SparseBooleanArray() {
+                    override fun get(key: Int) = key == Player.EVENT_PLAYBACK_STATE_CHANGED
+                })
+            listener.onEvents(this, Player.Events(flags))
+        }
+    }
+
+    private fun withQueue(
+        ids: List<String> = listOf("A", "B"),
+        start: Int = 0,
+        mode: RepeatMode = RepeatMode.OFF,
+        prepareTrack: suspend (Track) -> Result<Track> = { Result.success(it) },
+        check: TestScope.(PlaybackManager, QueuePlayer, MutableStateFlow<List<Track>>) -> Unit
+    ) = runTest {
+        val tracks = MutableStateFlow(ids.map {
+            Track(it, it, "", TrackSourceType.LOCAL, it, durationMs = 60_000L, detectedBpm = 120.0)
+        })
+        val library = object : LibraryStore by unused<LibraryStore>() {
+            override val allTracks = tracks
+            override suspend fun getTrackById(trackId: String) = tracks.value.firstOrNull { it.id == trackId }
+            override suspend fun ensureTrackReady(trackId: String) =
+                prepareTrack(checkNotNull(getTrackById(trackId)))
+        }
+        val settings = object : SettingsStore by unused<SettingsStore>() {
+            override val settings = flowOf(AppSettings())
+        }
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+        }
+        val player = QueuePlayer(unused())
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val manager = PlaybackManager(
+                context, settings, library, BpmMatcher(), backgroundScope, player,
+                useWakeLock = false, artworkDispatcher = dispatcher
+            )
+            repeat(mode.ordinal) { manager.cycleRepeatMode() }
+            manager.playTracks(tracks.value, start)
+            runCurrent()
+            assertEquals(mode, manager.state.value.repeatMode)
+            assertEquals(null, manager.state.value.errorMessage)
+            assertEquals(listOf("setMediaItems ${ids[start]} 0 0", "playWhenReady true", "prepare"), player.calls)
+            player.calls.clear()
+            check(manager, player, tracks)
+            assertEquals(null, manager.state.value.errorMessage)
+        } finally {
+            backgroundScope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun endedAdvancesWithoutPausingOrEmptyingTimeline() = withQueue { manager, player, _ ->
+        player.end()
+        runCurrent()
+        assertEquals(1, manager.state.value.currentIndex)
+        assertEquals(listOf("setMediaItems B 0 0", "playWhenReady true", "prepare"), player.calls)
+    }
+
+    @Test
+    fun repeatAllWrapsAfterLastTrack() = withQueue(start = 1, mode = RepeatMode.ALL) { manager, player, _ ->
+        player.end()
+        runCurrent()
+        assertEquals(0, manager.state.value.currentIndex)
+        assertEquals(listOf("setMediaItems A 0 0", "playWhenReady true", "prepare"), player.calls)
+    }
+
+    @Test
+    fun repeatAllRestartsSingleTrack() = withQueue(listOf("A"), mode = RepeatMode.ALL) { manager, player, _ ->
+        player.end()
+        runCurrent()
+        assertEquals(0, manager.state.value.currentIndex)
+        assertEquals(listOf("setMediaItems A 0 0", "playWhenReady true", "prepare"), player.calls)
+    }
+
+    @Test
+    fun repeatOneSeeksAndPlaysInPlace() = withQueue(mode = RepeatMode.ONE) { manager, player, _ ->
+        player.end()
+        runCurrent()
+        assertEquals(0, manager.state.value.currentIndex)
+        assertEquals(listOf("seekTo 0", "play"), player.calls)
+    }
+
+    @Test
+    fun manualSkipPausesOutgoingTrackWithoutClearingIt() = withQueue { manager, player, _ ->
+        assertTrue(player.isPlaying)
+        manager.skipNext()
+        runCurrent()
+        assertEquals(listOf("pause", "setMediaItems B 0 0", "playWhenReady true", "prepare"), player.calls)
+    }
+
+    @Test
+    fun externalPlayWaitsForPendingSkipAndRetriesAfterCancellation() {
+        var attempts = 0
+        withQueue(prepareTrack = { track ->
+            if (track.id == "B" && ++attempts == 1) awaitCancellation()
+            Result.success(track)
+        }) { manager, player, _ ->
+            val external = PaceBeatPlaybackService.QueuePlayer(player)
+            manager.skipNext()
+            runCurrent()
+            assertEquals("B", manager.state.value.currentTrack?.id)
+            assertEquals("A", player.currentMediaItem?.mediaId)
+            external.play()
+            runCurrent()
+            assertTrue(manager.state.value.isBuffering)
+            assertEquals(1, attempts)
+            assertEquals(listOf("pause"), player.calls)
+
+            manager.togglePlayPause()
+            runCurrent()
+            assertFalse(manager.state.value.isBuffering)
+            external.play()
+            runCurrent()
+            assertEquals(listOf("pause", "setMediaItems B 0 0", "playWhenReady true", "prepare"), player.calls)
+            player.calls.clear()
+            external.play()
+            assertEquals(listOf("play"), player.calls)
+        }
+    }
+
+    @Test
+    fun externalPlayWhenReadyRetriesFailedSkipInsteadOfResumingPreviousItem() {
+        var attempts = 0
+        withQueue(prepareTrack = { track ->
+            if (track.id == "B" && ++attempts == 1) Result.failure(IllegalStateException("unavailable"))
+            else Result.success(track)
+        }) { manager, player, _ ->
+            val external = PaceBeatPlaybackService.QueuePlayer(player)
+            manager.skipNext()
+            runCurrent()
+            assertEquals("unavailable", manager.state.value.errorMessage)
+            assertEquals("B", manager.state.value.currentTrack?.id)
+            assertEquals("A", player.currentMediaItem?.mediaId)
+            external.playWhenReady = true
+            runCurrent()
+            assertEquals(listOf("pause", "setMediaItems B 0 0", "playWhenReady true", "prepare"), player.calls)
+            player.calls.clear()
+            external.playWhenReady = true
+            assertEquals(listOf("playWhenReady true"), player.calls)
+        }
+    }
+
+    @Test
+    fun externalPlayButtonSequenceDuringAutoAdvanceBufferingDoesNotRestartEndedTrack() {
+        var releaseNext: kotlinx.coroutines.CompletableDeferred<Track>? = null
+        withQueue(prepareTrack = { track ->
+            if (track.id == "B") {
+                val gate = kotlinx.coroutines.CompletableDeferred<Track>()
+                releaseNext = gate
+                Result.success(gate.await())
+            } else Result.success(track)
+        }) { manager, player, _ ->
+            val external = PaceBeatPlaybackService.QueuePlayer(player)
+            player.end()
+            runCurrent()
+            assertEquals("B", manager.state.value.currentTrack?.id)
+            assertEquals("A", player.currentMediaItem?.mediaId)
+            assertEquals(Player.STATE_ENDED, player.playbackState)
+            assertTrue(player.playWhenReady)
+            assertTrue(manager.state.value.isBuffering)
+
+            // Mirrors Media3 Util.handlePlayButtonAction() when underlying player is STATE_ENDED.
+            external.seekToDefaultPosition()
+            external.seekToDefaultPosition(0)
+            external.seekTo(1_000L)
+            external.seekTo(0, 1_000L)
+            external.prepare()
+            external.play()
+            runCurrent()
+            assertEquals(emptyList<String>(), player.calls)
+
+            val trackB = manager.state.value.currentTrack!!
+            releaseNext!!.complete(trackB)
+            runCurrent()
+            assertEquals(listOf("setMediaItems B 0 0", "playWhenReady true", "prepare"), player.calls)
+            player.calls.clear()
+
+            external.seekToDefaultPosition()
+            external.seekTo(500L)
+            external.play()
+            assertEquals(listOf("seekToDefaultPosition", "seekTo 500", "play"), player.calls)
+        }
+    }
+
+    @Test
+    fun emptyQueueStopsAndClearsPlayer() = withQueue { manager, player, tracks ->
+        tracks.value = emptyList()
+        runCurrent()
+        assertTrue(manager.state.value.queue.isEmpty())
+        assertEquals(listOf("stop", "clearMediaItems"), player.calls)
+    }
 
     @Test
     fun deletedEntriesAreSkippedBeforeAndAfterTheLibraryEmission() = runTest {

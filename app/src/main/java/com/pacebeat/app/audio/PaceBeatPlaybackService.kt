@@ -2,6 +2,7 @@ package com.pacebeat.app.audio
 
 import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -23,6 +24,7 @@ import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.pacebeat.app.data.youtube.OkHttpDownloader
+import com.pacebeat.app.domain.log.DiagnosticLog
 import java.util.NoSuchElementException
 
 @OptIn(UnstableApi::class)
@@ -59,6 +61,12 @@ class PaceBeatPlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagnosticLog.record("Service", "onCreate")
+        setListener(object : Listener {
+            override fun onForegroundServiceStartNotAllowedException() {
+                DiagnosticLog.record("Service", "foreground start denied by OS")
+            }
+        })
         val renderers = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context,
@@ -98,7 +106,14 @@ class PaceBeatPlaybackService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        DiagnosticLog.record("Service", "onTaskRemoved")
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        clearListener()
+        DiagnosticLog.record("Service", "onDestroy")
         PlaybackBridge.detach(chain.metronomeAudioProcessor)
         session?.run {
             player.release()
@@ -109,7 +124,36 @@ class PaceBeatPlaybackService : MediaSessionService() {
     }
 
     // Only the prepared item is in ExoPlayer; headset skips must prepare the next queue entry first.
-    private class QueuePlayer(player: Player) : ForwardingPlayer(player) {
+    internal class QueuePlayer(player: Player) : ForwardingPlayer(player) {
+        override fun prepare() {
+            if (!PlaybackBridge.isStaleMedia(currentMediaItem?.mediaId)) super.prepare()
+        }
+
+        override fun seekToDefaultPosition() {
+            if (!PlaybackBridge.isStaleMedia(currentMediaItem?.mediaId)) super.seekToDefaultPosition()
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) {
+            if (!PlaybackBridge.isStaleMedia(currentMediaItem?.mediaId)) super.seekToDefaultPosition(mediaItemIndex)
+        }
+
+        override fun seekTo(positionMs: Long) {
+            if (!PlaybackBridge.isStaleMedia(currentMediaItem?.mediaId)) super.seekTo(positionMs)
+        }
+
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+            if (!PlaybackBridge.isStaleMedia(currentMediaItem?.mediaId)) super.seekTo(mediaItemIndex, positionMs)
+        }
+
+        override fun play() {
+            if (!PlaybackBridge.interceptExternalPlay(currentMediaItem?.mediaId)) super.play()
+        }
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            if (playWhenReady && PlaybackBridge.interceptExternalPlay(currentMediaItem?.mediaId)) return
+            super.setPlayWhenReady(playWhenReady)
+        }
+
         override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands()
             .buildUpon()
             .addAll(

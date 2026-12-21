@@ -3,7 +3,6 @@ package com.pacebeat.app.audio
 import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
-import com.pacebeat.app.domain.contract.PlaybackController
 import com.pacebeat.app.domain.model.MetronomeConfig
 import com.pacebeat.app.domain.model.SegmentPlaybackSpec
 
@@ -38,11 +37,17 @@ internal class TempoSchedule(segments: List<SegmentPlaybackSpec>) {
 internal object PlaybackBridge {
     private var processor: MetronomeAudioProcessor? = null
     private var latest = MetronomeConfig()
-    @Volatile var controller: PlaybackController? = null
+    @Volatile var controller: PlaybackManager? = null
     @Volatile var tempoSchedule: TempoSchedule? = null
         private set
     @Volatile var renderedTempo: TempoSchedule.Point? = null
         private set
+
+    fun isStaleMedia(playerMediaId: String?) =
+        controller?.isStaleMedia(playerMediaId) == true
+
+    fun interceptExternalPlay(playerMediaId: String?) =
+        controller?.interceptExternalPlay(playerMediaId) == true
 
     @Synchronized
     fun setTempoSchedule(schedule: TempoSchedule?) {

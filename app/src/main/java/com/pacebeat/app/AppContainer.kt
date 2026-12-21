@@ -95,7 +95,8 @@ class AppContainer(context: Context) {
             libraryStore = libraryStore,
             playbackController = playbackController,
             bpmCalculator = bpmCalculator,
-            appUpdater = appUpdater
+            appUpdater = appUpdater,
+            diagnosticContext = appContext
         )
     }
 }

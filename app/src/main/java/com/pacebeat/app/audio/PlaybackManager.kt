@@ -7,6 +7,7 @@ import android.media.AudioTrack
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Looper
+import android.os.PowerManager
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -34,6 +35,7 @@ import java.io.File
 import java.net.URI
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -124,13 +126,24 @@ internal class PlaybackQueue(val ui: PlaybackUiState, val order: List<Int>) {
 }
 
 @OptIn(UnstableApi::class)
-class PlaybackManager(
+class PlaybackManager internal constructor(
     context: Context,
     private val settingsStore: SettingsStore,
     private val libraryStore: LibraryStore,
     private val bpmCalculator: BpmMatchCalculator,
-    scope: CoroutineScope
+    scope: CoroutineScope,
+    private var controller: Player?,
+    private val useWakeLock: Boolean = true,
+    private val artworkDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : PlaybackController {
+    constructor(
+        context: Context,
+        settingsStore: SettingsStore,
+        libraryStore: LibraryStore,
+        bpmCalculator: BpmMatchCalculator,
+        scope: CoroutineScope
+    ) : this(context, settingsStore, libraryStore, bpmCalculator, scope, null)
+
     private val app = context.applicationContext
     private val main = CoroutineScope(scope.coroutineContext + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(PlaybackUiState())
@@ -139,7 +152,6 @@ class PlaybackManager(
         get() = mutableState.value
         set(value) { mutableState.value = value }
 
-    private var controller: MediaController? = null
     private var preparation: Job? = null
     private var preview: Job? = null
     private var prepared = false
@@ -152,13 +164,23 @@ class PlaybackManager(
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
-            if (!prepared || player.currentMediaItem?.mediaId != ui.currentTrack?.id) return
+            val ended = events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) &&
+                player.playbackState == Player.STATE_ENDED
+            val mediaId = player.currentMediaItem?.mediaId
+            if (ended) {
+                DiagnosticLog.record(
+                    "Player",
+                    "STATE_ENDED title=${ui.currentTrack?.title} repeat=${ui.repeatMode} " +
+                        "index=${ui.currentIndex}/${ui.queue.size} playWhenReady=${player.playWhenReady} " +
+                        "prepared=$prepared mediaIdMatch=${mediaId == ui.currentTrack?.id}"
+                )
+            }
+            if (!prepared || mediaId != ui.currentTrack?.id) return
             syncPosition(player)
-            if (events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) &&
-                player.playbackState == Player.STATE_ENDED && player.playWhenReady
-            ) {
+            if (ended && player.playWhenReady) {
                 if (ui.repeatMode == RepeatMode.ONE) {
                     player.seekTo(0L)
+                    player.play()
                 } else {
                     move(1)
                 }
@@ -166,11 +188,13 @@ class PlaybackManager(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            DiagnosticLog.record("Player", "onPlayerError ${error.errorCodeName}")
             playbackFailed(error)
         }
     }
 
     init {
+        controller?.addListener(listener)
         action {
             libraryStore.allTracks.collect(::reconcileQueue)
         }
@@ -202,13 +226,16 @@ class PlaybackManager(
         }
     }
 
-    private suspend fun connect(): MediaController {
-        controller?.takeIf { it.isConnected }?.let { return it }
+    private fun connectedPlayer() = controller?.takeIf { it !is MediaController || it.isConnected }
+
+    private suspend fun connect(): Player {
+        connectedPlayer()?.let { return it }
         val token = SessionToken(app, ComponentName(app, PaceBeatPlaybackService::class.java))
         val future = MediaController.Builder(app, token)
             .setApplicationLooper(Looper.getMainLooper())
             .setListener(object : MediaController.Listener {
                 override fun onDisconnected(controller: MediaController) {
+                    DiagnosticLog.record("Player", "onDisconnected")
                     if (this@PlaybackManager.controller === controller) {
                         this@PlaybackManager.controller = null
                         playbackFailed(IllegalStateException("재생 서비스 연결이 끊겼습니다."))
@@ -255,23 +282,47 @@ class PlaybackManager(
         }
     }
 
-    private fun stopCurrent() {
+    private fun resetPreparation() {
         preparation?.cancel()
         PlaybackBridge.setTempoSchedule(null)
         prepared = false
+    }
+
+    private fun stopCurrent() {
+        DiagnosticLog.record("Player", "stopCurrent")
+        resetPreparation()
         controller?.stop()
         controller?.clearMediaItems()
     }
 
+    private fun beginTransition() {
+        resetPreparation()
+        val player = connectedPlayer() ?: return
+        if (player.playbackState != Player.STATE_ENDED && (player.isPlaying || player.playWhenReady)) {
+            player.pause()
+        }
+    }
+
+    private fun acquirePrepWakeLock(): PowerManager.WakeLock? {
+        if (!useWakeLock) return null
+        return runCatching {
+            app.getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PaceBeat:TrackPrep")
+                ?.apply { acquire(120_000L) }
+        }.getOrNull()
+    }
+
     private fun load(index: Int, playWhenReady: Boolean = true) {
-        stopCurrent()
+        beginTransition()
         val selected = ui.queue[index]
+        DiagnosticLog.record("Player", "load start title=${selected.title} index=$index play=$playWhenReady")
         ui = ui.copy(
             currentIndex = index, currentTrack = selected, positionMs = 0L,
             durationMs = selected.durationMs, isPlaying = false, isBuffering = true,
             activeSegmentBpm = null, pitchLock = settings.defaultPitchLock, errorMessage = null
         )
         preparation = main.launch(Dispatchers.Main) {
+            val wakeLock = acquirePrepWakeLock()
             try {
                 val track = trackWrites.withLock {
                     val ready = libraryStore.ensureTrackReady(selected.id).getOrThrow()
@@ -282,7 +333,7 @@ class PlaybackManager(
                 }
                 val uri = track.cachedFilePath?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
                     ?: Uri.parse(track.sourceUri)
-                val artworkUri = withContext(Dispatchers.IO) {
+                val artworkUri = withContext(artworkDispatcher) {
                     runCatching { resolveArtworkUri(track, ::extractLocalArtwork) }.getOrNull()
                 }
                 val metadata = MediaMetadata.Builder()
@@ -295,13 +346,15 @@ class PlaybackManager(
                     .build()
                 val player = connect()
                 ensureActive()
-                player.setMediaItem(item)
+                player.setMediaItems(listOf(item), 0, 0L)
                 prepared = true
                 refreshPlayback()
                 player.playWhenReady = playWhenReady
                 player.prepare()
+                DiagnosticLog.record("Player", "load ready title=${track.title}")
             } catch (error: Exception) {
                 ensureActive()
+                DiagnosticLog.record("Player", "load failed title=${selected.title} ${error.javaClass.simpleName}")
                 val deleted = try {
                     libraryStore.getTrackById(selected.id) == null
                 } catch (lookupError: Exception) {
@@ -315,6 +368,8 @@ class PlaybackManager(
                 } else {
                     playbackFailed(error)
                 }
+            } finally {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
             }
         }
     }
@@ -417,6 +472,15 @@ class PlaybackManager(
         }
     }
 
+    internal fun isStaleMedia(playerMediaId: String?): Boolean =
+        ui.currentIndex >= 0 && (!prepared || playerMediaId != ui.currentTrack?.id)
+
+    internal fun interceptExternalPlay(playerMediaId: String?): Boolean {
+        if (!isStaleMedia(playerMediaId)) return false
+        if (!ui.isBuffering) load(ui.currentIndex)
+        return true
+    }
+
     override fun togglePlayPause() = action {
         val player = controller
         when {
@@ -452,13 +516,16 @@ class PlaybackManager(
     }
 
     private fun move(step: Int) {
-        if (order.isEmpty()) return
         val next = order.indexOf(ui.currentIndex) + step
-        when {
-            next in order.indices -> load(order[next])
-            ui.repeatMode == RepeatMode.ALL -> load(order[next.mod(order.size)])
-            step < 0 -> seekTo(0L)
+        val target = when {
+            order.isEmpty() -> null
+            next in order.indices -> order[next]
+            ui.repeatMode == RepeatMode.ALL -> order[next.mod(order.size)]
+            else -> null
         }
+        DiagnosticLog.record("Player", "move step=$step from=${ui.currentIndex} target=$target repeat=${ui.repeatMode}")
+        if (target != null) load(target)
+        else if (step < 0 && order.isNotEmpty()) seekTo(0L)
     }
 
     override fun skipNext() = action { move(1) }
