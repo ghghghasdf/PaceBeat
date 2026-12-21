@@ -12,6 +12,7 @@ import com.pacebeat.app.domain.model.MetronomeSound
 import com.pacebeat.app.domain.model.MetronomeTick
 import com.pacebeat.app.domain.model.PlaybackUiState
 import com.pacebeat.app.domain.model.Playlist
+import com.pacebeat.app.domain.model.PlaylistRefreshResult
 import com.pacebeat.app.domain.model.PlaylistWithTracks
 import com.pacebeat.app.domain.model.SpeedMatchMode
 import com.pacebeat.app.domain.model.Track
@@ -92,6 +93,7 @@ interface LibraryStore {
     fun observePlaylistWithTracks(playlistId: String): Flow<PlaylistWithTracks?>
     suspend fun getTrackById(trackId: String): Track?
     suspend fun importYouTubeUrl(url: String): Result<Playlist>
+    suspend fun refreshYouTubePlaylist(playlistId: String): Result<PlaylistRefreshResult>
     suspend fun importLocalAudioUris(
         uris: List<String>,
         playlistName: String = "내 음원"

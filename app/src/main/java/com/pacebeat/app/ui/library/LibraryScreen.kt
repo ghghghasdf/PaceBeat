@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -26,6 +27,7 @@ import com.pacebeat.app.ui.viewmodel.PaceBeatViewModel
 fun LibraryScreen(viewModel: PaceBeatViewModel, openPlaylist: (String) -> Unit) {
     val playlists by viewModel.playlistsWithTracks.collectAsStateWithLifecycle()
     val batch by viewModel.batchProgress.collectAsStateWithLifecycle()
+    val refreshingIds by viewModel.refreshingPlaylistIds.collectAsStateWithLifecycle()
     val importing by viewModel.isImportingYouTube.collectAsStateWithLifecycle()
     var showUrl by rememberSaveable { mutableStateOf(false) }
     var removing by remember { mutableStateOf<Playlist?>(null) }
@@ -77,6 +79,19 @@ fun LibraryScreen(viewModel: PaceBeatViewModel, openPlaylist: (String) -> Unit) 
                         Text(list.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text("${entry.tracks.size}곡 · 분석 완료 ${entry.tracks.count { it.isAnalyzed }}곡",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                    }
+                    if (!list.isLocalCollection && !list.sourceUrl.isNullOrBlank()) {
+                        val isRefreshing = list.id in refreshingIds
+                        IconButton(
+                            onClick = { viewModel.refreshYouTubePlaylist(list.id) },
+                            enabled = !isRefreshing && !(batch.isRunning && batch.playlistId == list.id)
+                        ) {
+                            if (isRefreshing) {
+                                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "${list.name} 플레이리스트 업데이트")
+                            }
+                        }
                     }
                     IconButton(onClick = { removing = list }) {
                         Icon(Icons.Rounded.DeleteOutline, "${list.name} 플레이리스트 삭제")

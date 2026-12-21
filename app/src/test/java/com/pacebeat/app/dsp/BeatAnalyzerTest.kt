@@ -22,11 +22,11 @@ class BeatAnalyzerTest {
 
     private fun clicks(start: Int, end: Int, bpm: Int) = clicks(start.toDouble(), end, bpm.toDouble())
 
-    private fun render(times: List<Double>, seconds: Int): FloatArray {
+    private fun render(times: List<Double>, seconds: Int, gain: (Double) -> Double = { 1.0 }): FloatArray {
         val samples = FloatArray(rate * seconds)
         times.forEachIndexed { beat, ms ->
             val start = (ms * rate / 1000).roundToInt()
-            val accent = if (beat % 4 == 0) 1.0 else 0.72
+            val accent = gain(ms) * if (beat % 4 == 0) 1.0 else 0.72
             for (i in 0 until minOf(rate / 12, samples.size - start)) {
                 val t = i.toDouble() / rate
                 samples[start + i] = (accent * (0.5 * exp(-60 * t) * sin(2 * PI * 105 * t) +
@@ -112,6 +112,30 @@ class BeatAnalyzerTest {
         )) {
             alignment(times.filter { it.toLong() in interior }, result.beatsMs.filter { it in interior }, 15)
         }
+    }
+
+    @Test fun louderSlowBridgeDoesNotExpandIntoQuieterFastSections() {
+        val times = clicks(0, 74400, 131) + clicks(74400, 98000, 91) + clicks(98200, 128000, 131)
+        val samples = render(times, 128) { if (it in 74400.0..<98200.0) 1.0 else 0.35 }
+        val result = analyzer.analyzePcm(samples, rate)
+        assertEquals(3, result.tempoSegments.size)
+        val (first, bridge, last) = result.tempoSegments
+        assertEquals(131.0, first.bpm, 0.5)
+        assertEquals(91.0, bridge.bpm, 0.5)
+        assertEquals(131.0, last.bpm, 0.5)
+        assertEquals(74400.0, bridge.startMs.toDouble(), 450.0)
+        assertEquals(98200.0, last.startMs.toDouble(), 450.0)
+    }
+
+    @Test fun quieterFastPulseStartsOnTimeAfterLouderSlowIntro() {
+        val times = clicks(0, 24000, 91) + clicks(24000, 54000, 131)
+        val samples = render(times, 54) { if (it < 24000) 1.0 else 0.35 }
+        val result = analyzer.analyzePcm(samples, rate)
+        assertEquals(2, result.tempoSegments.size)
+        val (intro, fast) = result.tempoSegments
+        assertEquals(91.0, intro.bpm, 0.5)
+        assertEquals(131.0, fast.bpm, 0.5)
+        assertEquals(24000.0, fast.startMs.toDouble(), 450.0)
     }
 
     @Test fun sustainedFourThirdsChangePreservesTheDominantTempoCluster() {

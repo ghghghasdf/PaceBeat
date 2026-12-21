@@ -577,6 +577,21 @@ class PlaybackQueueTest {
             assertEquals(-1, manager.state.value.currentIndex)
             assertFalse(manager.state.value.isBuffering)
 
+            // Subsequent mutations of surviving track A must keep reconciling without throwing.
+            val analyzedA = queue.first().copy(detectedBpm = 120.0)
+            val adjustedA = analyzedA.copy(beatOffsetMs = 25)
+            tracks.value = listOf(analyzedA)
+            runCurrent()
+            assertEquals(listOf(analyzedA), manager.state.value.queue)
+            assertEquals(-1, manager.state.value.currentIndex)
+            assertEquals(null, manager.state.value.currentTrack)
+            assertEquals(null, manager.state.value.errorMessage)
+            tracks.value = listOf(adjustedA)
+            runCurrent()
+            assertEquals(listOf(adjustedA), manager.state.value.queue)
+            assertEquals(-1, manager.state.value.currentIndex)
+            assertEquals(null, manager.state.value.errorMessage)
+
             // Repeat ALL: deleting final active track B wraps to A.
             tracks.value = queue
             manager.cycleRepeatMode()

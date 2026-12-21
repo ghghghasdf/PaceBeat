@@ -26,6 +26,8 @@ class PaceBeatViewModel(
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
     val allTracks = libraryStore.allTracks.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val batchProgress = libraryStore.batchProgress
+    private val refreshingIds = MutableStateFlow<Set<String>>(emptySet())
+    val refreshingPlaylistIds: StateFlow<Set<String>> = refreshingIds.asStateFlow()
     val playbackState = playbackController.state
     val updateState = appUpdater.state
     val currentVersionName = appUpdater.currentVersionName
@@ -106,6 +108,28 @@ class PaceBeatViewModel(
                 "$summary · 건너뜀: $failedText"
             } else {
                 summary
+            }
+        }
+    }
+
+    fun refreshYouTubePlaylist(playlistId: String) {
+        refreshingIds.update { ids ->
+            if (playlistId in ids) return
+            ids + playlistId
+        }
+        perform("플레이리스트를 업데이트하지 못했습니다") {
+            try {
+                val (playlist, added, removed) = libraryStore.refreshYouTubePlaylist(playlistId).getOrThrow()
+                if (removed > 0) refreshCacheSize()
+                val name = "‘${playlist.name}’"
+                message.value = when {
+                    added > 0 && removed > 0 -> "$name 업데이트 완료 · ${added}곡 추가, ${removed}곡 제거"
+                    added > 0 -> "$name 업데이트 완료 · 새 곡 ${added}곡 추가"
+                    removed > 0 -> "$name 업데이트 완료 · ${removed}곡 제거"
+                    else -> "${name}은 이미 최신 상태입니다"
+                }
+            } finally {
+                refreshingIds.update { it - playlistId }
             }
         }
     }

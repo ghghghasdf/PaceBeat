@@ -22,6 +22,8 @@ import kotlin.math.roundToInt
 fun PlaylistDetailScreen(viewModel: PaceBeatViewModel, playlistId: String, onBack: () -> Unit, onPlayer: () -> Unit) {
     val lists by viewModel.playlistsWithTracks.collectAsStateWithLifecycle()
     val batch by viewModel.batchProgress.collectAsStateWithLifecycle()
+    val refreshingIds by viewModel.refreshingPlaylistIds.collectAsStateWithLifecycle()
+    val isRefreshing = playlistId in refreshingIds
     val playing by viewModel.playbackState.collectAsStateWithLifecycle()
     var removing by remember { mutableStateOf<Track?>(null) }
     val entry = lists.firstOrNull { it.playlist.id == playlistId }
@@ -31,7 +33,27 @@ fun PlaylistDetailScreen(viewModel: PaceBeatViewModel, playlistId: String, onBac
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "뒤로") }
-                Text(entry?.playlist?.name ?: "플레이리스트", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    entry?.playlist?.name ?: "플레이리스트",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (entry != null && !entry.playlist.isLocalCollection && !entry.playlist.sourceUrl.isNullOrBlank()) {
+                    FilledTonalButton(
+                        onClick = { viewModel.refreshYouTubePlaylist(playlistId) },
+                        enabled = !isRefreshing && !running
+                    ) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.Refresh, null, Modifier.size(20.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text("업데이트")
+                    }
+                }
             }
         }
         item {
@@ -40,7 +62,7 @@ fun PlaylistDetailScreen(viewModel: PaceBeatViewModel, playlistId: String, onBac
                     if (running) viewModel.cancelBatchAnalysis()
                     else viewModel.startBatchCacheAndAnalyze(playlistId)
                 },
-                enabled = running || (!batch.isRunning && tracks.isNotEmpty()),
+                enabled = running || (!isRefreshing && !batch.isRunning && tracks.isNotEmpty()),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (running) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
                 ),

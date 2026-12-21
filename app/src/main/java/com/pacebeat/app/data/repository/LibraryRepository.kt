@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import com.pacebeat.app.data.db.PaceBeatDao
+import com.pacebeat.app.data.db.PlaylistEntity
 import com.pacebeat.app.data.db.TrackAnalysisCodec
 import com.pacebeat.app.data.db.toDomain
 import com.pacebeat.app.data.db.toEntity
@@ -15,6 +16,7 @@ import com.pacebeat.app.domain.model.AnalysisStatus
 import com.pacebeat.app.domain.model.BatchAnalysisProgress
 import com.pacebeat.app.domain.model.LocalImportResult
 import com.pacebeat.app.domain.model.Playlist
+import com.pacebeat.app.domain.model.PlaylistRefreshResult
 import com.pacebeat.app.domain.model.PlaylistWithTracks
 import com.pacebeat.app.domain.model.SpeedMatchMode
 import com.pacebeat.app.domain.model.Track
@@ -23,6 +25,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +45,24 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-const val CURRENT_ANALYSIS_VERSION = 3
+const val CURRENT_ANALYSIS_VERSION = 4
+
+internal class PlaylistGenerations {
+    private val playlistGenerations = ConcurrentHashMap<String, Long>()
+    private val counter = AtomicLong()
+
+    operator fun get(id: String): Long? = playlistGenerations[id]
+
+    fun bump(id: String) {
+        playlistGenerations[id] = counter.incrementAndGet()
+    }
+
+    fun checkCurrent(current: PlaylistEntity?, originalCreatedAtMs: Long, expectedGen: Long?) {
+        check(current != null && current.createdAtMs == originalCreatedAtMs && this[current.id] == expectedGen) {
+            "플레이리스트가 변경되어 업데이트를 취소했습니다."
+        }
+    }
+}
 
 class LibraryRepository(
     context: Context,
@@ -57,11 +77,13 @@ class LibraryRepository(
     private val trackLocks = ConcurrentHashMap<String, Mutex>()
     private fun trackLock(id: String) = trackLocks.computeIfAbsent(id) { Mutex() }
     private val deletionLock = Mutex()
+    private val generations = PlaylistGenerations()
     private val reconciliation = appScope.launch(Dispatchers.IO) { dao.reconcileInterruptedStatuses() }
     private val progress = MutableStateFlow(BatchAnalysisProgress())
     private var batch: Job? = null
     private var batchPlaylistId: String? = null
     private var deletingPlaylistId: String? = null
+    private val refreshingIds = mutableSetOf<String>()
     override val batchProgress = progress.asStateFlow()
 
     override val allTracks = dao.observeTracks().map { rows -> rows.map { it.toDomain() } }
@@ -92,8 +114,52 @@ class LibraryRepository(
 
     override suspend fun importYouTubeUrl(url: String) = result {
         val (playlist, tracks) = youtubeService.fetchPlaylistOrVideo(url)
-        deletionLock.withLock { dao.saveCollection(playlist.toEntity(), tracks.map { it.toEntity() }) }
+        saveImport(playlist, tracks)
         playlist
+    }
+
+    private suspend fun saveImport(playlist: Playlist, tracks: List<Track>) = deletionLock.withLock {
+        withContext(NonCancellable) {
+            dao.saveCollection(playlist.toEntity(), tracks.map { it.toEntity() })
+            generations.bump(playlist.id)
+        }
+    }
+
+    override suspend fun refreshYouTubePlaylist(playlistId: String) = result {
+        val unavailable = "업데이트할 수 없는 플레이리스트입니다."
+        val (sourceUrl, originalCreatedAtMs, expectedGen) = deletionLock.withLock {
+            val existing = checkNotNull(dao.getPlaylist(playlistId)) { unavailable }
+            val url = existing.sourceUrl
+            check(!existing.isLocalCollection && !url.isNullOrBlank()) { unavailable }
+            Triple(url, existing.createdAtMs, generations[playlistId])
+        }
+        synchronized(this@LibraryRepository) {
+            check(!(batch?.isCompleted == false && batchPlaylistId == playlistId)) {
+                "분석 중인 플레이리스트는 완료 후 업데이트해 주세요."
+            }
+            check(refreshingIds.add(playlistId)) { "이미 업데이트 중인 플레이리스트입니다." }
+        }
+        try {
+            val snapshot = youtubeService.fetchPlaylistSnapshot(sourceUrl)
+            val fetched = snapshot.collection
+            val updated = fetched.playlist.copy(id = playlistId, sourceUrl = sourceUrl)
+            deletionLock.withLock {
+                generations.checkCurrent(dao.getPlaylist(playlistId), originalCreatedAtMs, expectedGen)
+                val previousIds = dao.trackIds(playlistId).toSet()
+                val newIds = fetched.tracks.map { it.id }.toSet()
+                val added = (newIds - previousIds).size
+                val candidateRemovedIds = if (snapshot.isComplete) previousIds.filterNot { it in newIds } else emptyList()
+                removeFiles(candidateRemovedIds) {
+                    dao.replaceCollectionAndDeleteOrphans(
+                        updated.toEntity(), fetched.tracks.map { it.toEntity() }, pruneRemoved = snapshot.isComplete
+                    ).also { generations.bump(playlistId) }
+                }
+                val removed = candidateRemovedIds.size
+                PlaylistRefreshResult(updated, added, removed, previousIds.size + added - removed)
+            }
+        } finally {
+            synchronized(this@LibraryRepository) { refreshingIds.remove(playlistId) }
+        }
     }
 
     override suspend fun importLocalAudioUris(uris: List<String>, playlistName: String) = result {
@@ -121,11 +187,7 @@ class LibraryRepository(
                 if (names.isNotBlank()) "선택한 음원을 읽을 수 없습니다 ($names)."
                 else "선택한 음원을 읽을 수 없습니다. 파일과 접근 권한을 확인하세요."
             }
-            deletionLock.withLock {
-                withContext(NonCancellable) {
-                    dao.saveCollection(playlist.toEntity(), tracks.map { it.toEntity() })
-                }
-            }
+            saveImport(playlist, tracks)
             LocalImportResult(tracks.toList(), failed.toList())
         } catch (e: Exception) {
             tracks.forEach { it.cachedFilePath?.let { path -> File(path).delete() } }
@@ -144,7 +206,9 @@ class LibraryRepository(
                 synchronized(this@LibraryRepository) {
                     if (job != null && batch === job) progress.value = BatchAnalysisProgress()
                 }
-                removeFiles(dao.trackIds(playlistId)) { dao.deletePlaylistAndOrphans(playlistId) }
+                removeFiles(dao.trackIds(playlistId)) {
+                    dao.deletePlaylistAndOrphans(playlistId).also { generations.bump(playlistId) }
+                }
             } finally {
                 synchronized(this@LibraryRepository) { deletingPlaylistId = null }
             }
@@ -193,7 +257,7 @@ class LibraryRepository(
 
     @Synchronized
     override fun startBatchCacheAndAnalyze(playlistId: String) {
-        if (batch?.isCompleted == false || deletingPlaylistId == playlistId) return
+        if (batch?.isCompleted == false || deletingPlaylistId == playlistId || playlistId in refreshingIds) return
         batchPlaylistId = playlistId
         batch = appScope.launch(Dispatchers.IO) {
             progress.value = BatchAnalysisProgress(isRunning = true, playlistId = playlistId)

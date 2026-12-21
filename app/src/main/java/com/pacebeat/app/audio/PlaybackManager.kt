@@ -58,6 +58,41 @@ internal fun PlaybackUiState.atPlaybackHead(schedule: TempoSchedule?): PlaybackU
     )
 }
 
+internal class PlaybackQueue(val ui: PlaybackUiState, val order: List<Int>) {
+    fun reconcileQueue(tracks: List<Track>): PlaybackQueue {
+        if (ui.queue.isEmpty()) return this
+        val latest = tracks.associateBy { it.id }
+        val remap = IntArray(ui.queue.size) { -1 }
+        val queue = buildList {
+            ui.queue.forEachIndexed { index, track ->
+                val updated = latest[track.id] ?: return@forEachIndexed
+                remap[index] = size
+                add(updated)
+            }
+        }
+        if (queue == ui.queue) return this
+        fun survivingIndex(index: Int) = remap.getOrNull(index)?.takeIf { it >= 0 }
+        val remaining = order.mapNotNull(::survivingIndex)
+        if (queue.isNotEmpty() && ui.currentIndex !in ui.queue.indices) {
+            return PlaybackQueue(ui.copy(queue = queue, currentIndex = -1, currentTrack = null), remaining)
+        }
+
+        val index = survivingIndex(ui.currentIndex)
+            ?: order.asSequence().dropWhile { it != ui.currentIndex }.firstNotNullOfOrNull(::survivingIndex)
+            ?: remaining.firstOrNull()?.takeIf { ui.repeatMode == RepeatMode.ALL }
+        val updated = if (index == null) {
+            ui.copy(
+                queue = queue, currentIndex = -1, currentTrack = null,
+                isPlaying = false, isBuffering = false, positionMs = 0L, durationMs = 0L,
+                activeSegmentBpm = null, errorMessage = null
+            )
+        } else {
+            ui.copy(queue = queue, currentIndex = index, currentTrack = queue[index])
+        }
+        return PlaybackQueue(updated, remaining)
+    }
+}
+
 @OptIn(UnstableApi::class)
 class PlaybackManager(
     context: Context,
@@ -248,48 +283,20 @@ class PlaybackManager(
 
     private fun reconcileQueue(tracks: List<Track>) {
         val previous = ui
-        if (previous.queue.isEmpty()) return
-        val latest = tracks.associateBy { it.id }
-        val remap = IntArray(previous.queue.size) { -1 }
-        val queue = buildList {
-            previous.queue.forEachIndexed { index, track ->
-                val updated = latest[track.id] ?: return@forEachIndexed
-                remap[index] = size
-                add(updated)
-            }
-        }
-        if (queue == previous.queue) return
-        if (queue.isEmpty()) {
-            stopCurrent()
-            order = emptyList()
-            ui = previous.copy(
-                queue = emptyList(), currentIndex = -1, currentTrack = null,
-                isPlaying = false, isBuffering = false, positionMs = 0L, durationMs = 0L,
-                activeSegmentBpm = null, errorMessage = null
-            )
-            refreshPlayback()
+        val updated = PlaybackQueue(previous, order).reconcileQueue(tracks)
+        if (updated.ui === previous) return
+        order = updated.order
+        val track = updated.ui.currentTrack
+        if (track == null) {
+            val stop = updated.ui.queue.isEmpty() || previous.currentIndex in previous.queue.indices
+            if (stop) stopCurrent()
+            ui = updated.ui
+            if (stop) refreshPlayback()
             return
         }
-
-        val current = remap[previous.currentIndex]
-        val successor = order.asSequence().dropWhile { it != previous.currentIndex }
-            .map { remap[it] }.firstOrNull { it >= 0 }
-        order = order.map { remap[it] }.filter { it >= 0 }
-        if (current < 0 && successor == null && previous.repeatMode != RepeatMode.ALL) {
-            stopCurrent()
-            ui = previous.copy(
-                queue = queue, currentIndex = -1, currentTrack = null,
-                isPlaying = false, isBuffering = false, positionMs = 0L, durationMs = 0L,
-                activeSegmentBpm = null, errorMessage = null
-            )
-            refreshPlayback()
-            return
-        }
-        val index = successor ?: order.first()
-        val track = queue[index]
-        ui = previous.copy(queue = queue, currentIndex = index, currentTrack = track)
-        if (current < 0) {
-            load(index, playWhenReady = if (prepared) controller?.playWhenReady == true else previous.isBuffering)
+        ui = updated.ui
+        if (track.id != previous.currentTrack?.id) {
+            load(ui.currentIndex, playWhenReady = if (prepared) controller?.playWhenReady == true else previous.isBuffering)
         } else if (track != previous.currentTrack) {
             if (track.durationMs > 0) ui = ui.copy(durationMs = track.durationMs)
             if (prepared) refreshPlayback()
@@ -387,8 +394,10 @@ class PlaybackManager(
 
     private fun rebuildOrder() {
         val indices = ui.queue.indices.toList()
-        order = if (ui.shuffleEnabled && indices.isNotEmpty()) {
+        order = if (ui.shuffleEnabled && ui.currentIndex in ui.queue.indices) {
             listOf(ui.currentIndex) + (indices - ui.currentIndex).shuffled()
+        } else if (ui.shuffleEnabled) {
+            indices.shuffled()
         } else indices
     }
 

@@ -381,45 +381,61 @@ class BeatAnalyzer {
         segments: List<TempoSegment>, signal: FloatArray, fps: Double
     ): List<TempoSegment> {
         if (segments.size < 2) return segments
-        val grids = segments.map { grid(it, signal, fps) }
         val result = segments.toMutableList()
-        fun strength(ms: Double, period: Double): Double {
+        val radius = (0.025 * fps).roundToInt()
+        fun strength(ms: Double): Double {
             val frame = (ms * fps / 1000).roundToInt()
-            val radius = (period * fps / 1000 / 16).roundToInt()
-            return (frame - radius..frame + radius).maxOf { signal[it] }.toDouble()
+            val range = maxOf(0, frame - radius)..minOf(signal.lastIndex, frame + radius)
+            return range.maxOf { signal[it] }.toDouble()
+        }
+        fun baseline(segment: TempoSegment): Double {
+            val grid = grid(segment, signal, fps)
+            var beat = grid.atOrAfter(segment.startMs.toDouble())
+            var total = 0.0
+            var count = 0
+            while (beat < segment.endMs) {
+                total += strength(beat)
+                count++
+                beat += grid.period
+            }
+            return total / maxOf(1, count)
         }
         for (i in 0 until segments.lastIndex) {
-            val left = grids[i]
-            val right = grids[i + 1]
-            val coarse = result[i].endMs
-            val lo = maxOf(result[i].startMs + 1_000, coarse - 4_000).toDouble()
-            val hi = minOf(result[i + 1].endMs - 1_000, coarse + 4_000).toDouble()
-            // Compare the two phase-locked grids at each possible first beat of the new pulse.
-            var cut = right.atOrAfter(lo)
+            val before = result[i]
+            val after = result[i + 1]
+            val coarse = before.endMs
+            val lo = maxOf(before.startMs + 2_000, coarse - 6_000)
+            val hi = minOf(after.endMs - 2_000, coarse + 6_000)
+            if (lo >= coarse || hi <= coarse) continue
+            val leftMean = baseline(before.copy(endMs = lo))
+            val rightMean = baseline(after.copy(startMs = hi))
+            if (leftMean == 0.0 || rightMean == 0.0) continue
+
+            // A small tempo error can move the local phase beyond the onset tolerance.
+            val left = grid(before.copy(startMs = lo), signal, fps)
+            val right = grid(after.copy(endMs = hi), signal, fps)
+            var cut = right.atOrAfter(lo.toDouble())
+            var beat = left.atOrAfter(cut - left.period / 2)
+            var score = 0.0
             var best = Double.NEGATIVE_INFINITY
+            var boundary = coarse
+            // The new pulse starts at the cut. Until then the nearest old beat represents each instant.
             while (cut <= hi) {
-                var score = 0.0
-                var count = 0
-                var beat = left.atOrAfter(lo)
-                while (beat < cut - minOf(left.period, right.period) / 2) {
-                    score += strength(beat, left.period)
-                    count++
-                    beat += left.period
-                }
-                beat = cut
-                while (beat <= hi) {
-                    score += strength(beat, right.period)
-                    count++
-                    beat += right.period
-                }
-                score /= count
                 if (score > best) {
                     best = score
-                    result[i] = result[i].copy(endMs = cut.roundToLong())
-                    result[i + 1] = result[i + 1].copy(startMs = cut.roundToLong())
+                    boundary = cut.roundToLong()
                 }
-                cut += right.period
+                val next = cut + right.period
+                score -= strength(cut) * right.period / rightMean
+                while (cut < next) {
+                    val end = minOf(next, beat + left.period / 2)
+                    score += strength(beat) * (end - cut) / leftMean
+                    if (end < next) beat += left.period
+                    cut = end
+                }
             }
+            result[i] = before.copy(endMs = boundary)
+            result[i + 1] = after.copy(startMs = boundary)
         }
         return result
     }
@@ -431,7 +447,8 @@ class BeatAnalyzer {
             val next = segments.getOrNull(i + 1)
             val stop = if (next == null) segment.endMs.toDouble()
                 else segment.endMs - minOf(grid.period, 60_000 / next.bpm) / 2
-            var beat = grid.atOrAfter(segment.startMs - 1000 / fps)
+            val lead = if (i == 0) 1000 / fps else grid.period / 2
+            var beat = grid.atOrAfter(segment.startMs - lead)
             while (beat.roundToLong() < stop) {
                 beats.add(beat.roundToLong().coerceAtLeast(segment.startMs))
                 beat += grid.period

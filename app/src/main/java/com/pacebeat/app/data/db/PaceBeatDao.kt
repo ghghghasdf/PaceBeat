@@ -10,6 +10,18 @@ import com.pacebeat.app.domain.model.AnalysisStatus
 import com.pacebeat.app.domain.model.SpeedMatchMode
 import kotlinx.coroutines.flow.Flow
 
+private suspend fun PaceBeatDao.writeCollection(
+    playlist: PlaylistEntity,
+    tracks: List<TrackEntity>,
+    ids: Set<String>
+) {
+    val previous = getPlaylist(playlist.id)
+    upsertPlaylist(playlist.copy(createdAtMs = previous?.createdAtMs ?: playlist.createdAtMs))
+    insertTracks(tracks)
+    deleteCrossRefs(playlist.id)
+    upsertCrossRefs(ids.mapIndexed { position, id -> PlaylistTrackCrossRef(playlist.id, id, position) })
+}
+
 @Dao
 interface PaceBeatDao {
     @Query("SELECT * FROM playlists ORDER BY createdAtMs DESC")
@@ -41,14 +53,21 @@ interface PaceBeatDao {
 
     @Transaction
     suspend fun saveCollection(playlist: PlaylistEntity, tracks: List<TrackEntity>) {
-        val previous = getPlaylist(playlist.id)
-        upsertPlaylist(playlist.copy(createdAtMs = previous?.createdAtMs ?: playlist.createdAtMs))
-        insertTracks(tracks)
         val existing = if (playlist.isLocalCollection) trackIds(playlist.id) else emptyList()
-        deleteCrossRefs(playlist.id)
-        upsertCrossRefs((existing + tracks.map { it.id }).distinct().mapIndexed { position, id ->
-            PlaylistTrackCrossRef(playlist.id, id, position)
-        })
+        writeCollection(playlist, tracks, tracks.mapTo(existing.toMutableSet()) { it.id })
+    }
+
+    @Transaction
+    suspend fun replaceCollectionAndDeleteOrphans(
+        playlist: PlaylistEntity,
+        tracks: List<TrackEntity>,
+        pruneRemoved: Boolean
+    ): List<String> {
+        val previousIds = trackIds(playlist.id)
+        val finalIds = if (pruneRemoved) linkedSetOf<String>() else previousIds.toMutableSet()
+        tracks.mapTo(finalIds) { it.id }
+        writeCollection(playlist, tracks, finalIds)
+        return if (pruneRemoved) deleteOrphanTracks(previousIds.filterNot { it in finalIds }) else emptyList()
     }
 
     @Query("UPDATE tracks SET analysisStatus = :status, analysisError = :error WHERE id = :id")
@@ -110,6 +129,11 @@ interface PaceBeatDao {
     suspend fun deletePlaylistAndOrphans(playlistId: String): List<String> {
         val ids = trackIds(playlistId)
         deletePlaylist(playlistId)
+        return deleteOrphanTracks(ids)
+    }
+
+    @Transaction
+    suspend fun deleteOrphanTracks(ids: List<String>): List<String> {
         return ids.mapNotNull { id ->
             if (countPlaylistsForTrack(id) == 0) deleteTrackAndGetPath(id) else null
         }

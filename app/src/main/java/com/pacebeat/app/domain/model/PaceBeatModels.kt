@@ -124,6 +124,13 @@ data class LocalImportResult(
     val failedFileNames: List<String> = emptyList()
 )
 
+data class PlaylistRefreshResult(
+    val playlist: Playlist,
+    val addedCount: Int,
+    val removedCount: Int,
+    val totalCount: Int
+)
+
 data class AppSettings(
     val targetBpm: Int = 180,
     val defaultSpeedStrategy: DefaultSpeedStrategy = DefaultSpeedStrategy.FAST_FIRST,
