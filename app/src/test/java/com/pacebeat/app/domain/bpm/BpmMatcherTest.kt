@@ -62,6 +62,52 @@ class BpmMatcherTest {
         }
     }
 
+    private fun bridgeTrack(anchor: Double, bridge: Double) = track.copy(
+        durationMs = 60_000, detectedBpm = anchor, isVariableTempo = true, beatsMs = emptyList(),
+        tempoSegments = listOf(
+            TempoSegment(0, 20_000, anchor), TempoSegment(20_000, 40_000, bridge),
+            TempoSegment(40_000, 60_000, anchor)
+        )
+    )
+
+    @Test fun fasterBridgeKeepsTheHighSpeedAnchorOctaveAndRelocksAfterPhaseChanges() {
+        val song = bridgeTrack(108.0, 117.0)
+        val grids = song.tempoSegments.zip(listOf(48L, 46L, 343L)) { segment, phase ->
+            generateSequence(0) { it + 1 }
+                .map { segment.startMs + phase + (it * 60_000.0 / segment.bpm).roundToLong() }
+                .takeWhile { it < segment.endMs }.toList()
+        }
+        for ((mode, q) in listOf(MATCH_180 to 1.0, MATCH_90 to 2.0)) {
+            val measured = song.copy(beatsMs = grids.flatten(), preferredMatchMode = mode)
+            for (target in listOf(160, 170, 180, 185, 190)) {
+                val plan = matcher.buildPlaybackPlan(measured, target, FAST_FIRST, true)
+                assertEquals("$target $mode", listOf(q, q, q), plan.segments.map { it.ticksPerRawBeat })
+                val anchorSpeed = (target / (108 * q)).toFloat()
+                assertEquals(listOf(anchorSpeed, (target / (117 * q)).toFloat(), anchorSpeed),
+                    plan.segments.map { it.speed })
+                checkCadence(plan)
+                for (grid in grids) {
+                    for (beat in grid.takeLast(8)) checkBeat(plan, beat.toDouble())
+                }
+            }
+        }
+    }
+
+    @Test fun slowBridgeAtDoubleSpeedStillFlipsToNormalSpeed() {
+        val plan = matcher.buildPlaybackPlan(bridgeTrack(108.0, 90.0), 180, FAST_FIRST, true)
+        assertEquals(listOf(1.0, 2.0, 1.0), plan.segments.map { it.ticksPerRawBeat })
+        assertEquals(1f, plan.segments[1].speed, 0f)
+    }
+
+    @Test fun anchorNearDoubleSpeedKeepsFasterBridgeButFlipsSlowerBridge() {
+        val faster = matcher.buildPlaybackPlan(bridgeTrack(91.0, 98.0), 180, FAST_FIRST, true)
+        assertEquals(listOf(1.0, 1.0, 1.0), faster.segments.map { it.ticksPerRawBeat })
+        assertEquals(180f / 98, faster.segments[1].speed, 0f)
+        val slower = matcher.buildPlaybackPlan(bridgeTrack(91.0, 85.0), 180, FAST_FIRST, true)
+        assertEquals(listOf(1.0, 2.0, 1.0), slower.segments.map { it.ticksPerRawBeat })
+        assertEquals(180f / 170, slower.segments[1].speed, 0f)
+    }
+
     @Test fun fastIntroDoesNotClampTheDominantSlowOctave() {
         val song = dice.copy(
             detectedBpm = 65.0, preferredMatchMode = MATCH_90,

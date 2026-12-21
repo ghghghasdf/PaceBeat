@@ -292,6 +292,33 @@ class BeatAnalyzerTest {
 
     @Test fun twelveSecondIslandSurvivesBothTransitions() = interiorChange(150, 12)
 
+    @Test fun distinctBridgeRetainsEachBeatGridDespiteLowOverallVariation() {
+        val times = clicks(0, 70000, 108) + clicks(70000, 85278, 117) + clicks(85278, 170000, 108)
+        val result = analyzer.analyzePcm(render(times, 170), rate)
+        assertTrue(result.tempoVariancePercent in 2.0..<2.5)
+        assertTrue(result.isVariableTempo)
+        assertEquals(listOf(108.0, 117.0, 108.0), result.tempoSegments.map { it.bpm })
+        alignment(times, result.beatsMs, 15)
+    }
+
+    @Test fun modestInteriorBridgeKeepsTheDominantTempo() {
+        val times = clicks(0, 60000, 160) + clicks(60000, 71000, 152) + clicks(71000, 150000, 160)
+        val result = analyzer.analyzePcm(render(times, 150), rate)
+        assertFalse(result.isVariableTempo)
+        assertEquals(listOf(TempoSegment(0, 150000, 160.0)), result.tempoSegments)
+    }
+
+    @Test fun unpulsedNoiseBetweenSteadySectionsDoesNotChangeTempo() {
+        val times = clicks(173, 72000, 120)
+        val samples = render(times.filterNot { it in 30000.0..42000.0 }, 72)
+        val random = kotlin.random.Random(42)
+        for (i in 30 * rate until 42 * rate) samples[i] = (random.nextFloat() - 0.5f) * 0.2f
+        val result = analyzer.analyzePcm(samples, rate)
+        assertFalse(result.isVariableTempo)
+        assertEquals(listOf(TempoSegment(0, 72000, 120.0)), result.tempoSegments)
+        alignment(times, result.beatsMs, 15)
+    }
+
     @Test fun steadyThroughSilentBridgeAndDoubleTimeHats() {
         val times = clicks(173, 40000, 128)
         val samples = render(times.filterNot { it in 10000.0..16000.0 }, 40)

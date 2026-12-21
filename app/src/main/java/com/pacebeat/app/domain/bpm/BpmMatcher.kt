@@ -128,7 +128,9 @@ class BpmMatcher : BpmMatchCalculator {
             return@buildList
         }
 
-        val low = minOf(0.70, targetBpm / (anchor * ticksPerBeat()) * 0.85)
+        val anchorSpeed = targetBpm / (anchor * ticksPerBeat())
+        val low = minOf(0.70, anchorSpeed * 0.85)
+        val high = maxOf(1.52, minOf(1.95, anchorSpeed / 0.85))
         val segments = track.tempoSegments
         var first = 0
         while (first < segments.size) {
@@ -147,7 +149,7 @@ class BpmMatcher : BpmMatchCalculator {
             if (abs(bpm - anchor) <= anchor * 0.06) {
                 exponent = anchorExponent
             } else {
-                while (targetBpm / (bpm * ticksPerBeat()) > 1.52 && ticksPerBeat() < 16.0) exponent++
+                while (targetBpm / (bpm * ticksPerBeat()) > high && ticksPerBeat() < 16.0) exponent++
                 while (targetBpm / (bpm * ticksPerBeat()) < low && ticksPerBeat() > 0.125) exponent--
             }
             // If the octave limits would force Sonic to clamp, cadence takes priority.

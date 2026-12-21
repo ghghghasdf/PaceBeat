@@ -71,7 +71,7 @@ class BeatAnalyzer {
         val mean = final.sumOf { it.length * it.bpm } / activeDuration
         val variance = sqrt(final.sumOf { it.length * (it.bpm - mean) * (it.bpm - mean) } / activeDuration) / mean
         val bpm = dominantTempo(final)
-        if (final.size == 1 || variance < THRESHOLD) {
+        if (final.size == 1 || variance < THRESHOLD && !hasDistinctTempoSegment(final, bpm, onsets)) {
             val fitted = if (final.size == 1) bpm else measure(TempoSegment(startMs, endMs, bpm), onsets).bpm
             return steadyGrid(onsets, fitted, 100 * variance)
         }
@@ -525,14 +525,37 @@ class BeatAnalyzer {
         }
     }
 
+    private fun hasDistinctTempoSegment(
+        segments: List<TempoSegment>, dominant: Double, onsets: Onsets
+    ): Boolean = segments.any { segment ->
+        if (sameFamily(segment.bpm, dominant) || abs(segment.bpm - dominant) <= 0.06 * dominant) return@any false
+        val start = onsets.frameAt(segment.startMs)
+        val end = onsets.frameAt(segment.endMs)
+        val localFold = foldedPulse(onsets.combined, 60 * onsets.fps / segment.bpm, start, end)
+        val localPeak = localFold.max()
+        val dominantPeak = foldedPulse(onsets.combined, 60 * onsets.fps / dominant, start, end).max()
+        localPeak > 0 && localPeak >= 3.0 * localFold.average() && localPeak >= 1.5 * dominantPeak
+    }
+
     private fun measure(segment: TempoSegment, onsets: Onsets): TempoSegment {
         val start = onsets.frameAt(segment.startMs)
         val end = onsets.frameAt(segment.endMs)
+        fun measured(bpm: Double): TempoSegment {
+            // Whole-track rounding needs the unsnapped midpoint phase in steadyGrid.
+            if (start == onsets.activeStart && end == onsets.activeEnd) return segment.copy(bpm = bpm)
+            val nearest = bpm.roundToInt().toDouble()
+            if (nearest != bpm && abs(nearest - bpm) <= 0.10) {
+                val rawPeak = foldedPulse(onsets.combined, 60 * onsets.fps / bpm, start, end).max()
+                val intPeak = foldedPulse(onsets.combined, 60 * onsets.fps / nearest, start, end).max()
+                if (intPeak >= rawPeak) return segment.copy(bpm = nearest)
+            }
+            return segment.copy(bpm = bpm)
+        }
         val peaks = tempo(onsets.combined, onsets.fps, start, end) { sameFamily(it, segment.bpm) }
         val best = peaks.firstOrNull() ?: return segment
         val other = peaks.firstOrNull {
             it.score >= 0.8 * best.score && !near(it.bpm, best.bpm) && sameFamily(it.bpm, best.bpm)
-        } ?: return segment.copy(bpm = best.bpm)
+        } ?: return measured(best.bpm)
         val fast = maxOf(best.bpm, other.bpm)
         val slow = minOf(best.bpm, other.bpm)
         // Comparable combs are common at double time. Check whether every other pulse is weaker.
@@ -545,7 +568,7 @@ class BeatAnalyzer {
         }
         val preferFast = fast * slow < 120 * 120 ||
             evenAccents(onsets.combined) && evenAccents(onsets.bass) && evenAccents(onsets.presence)
-        return segment.copy(bpm = if (preferFast) fast else slow)
+        return measured(if (preferFast) fast else slow)
     }
 
     private fun resolveFourThirds(segment: TempoSegment, onsets: Onsets): TempoSegment {
