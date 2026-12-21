@@ -687,14 +687,22 @@ class BeatAnalyzer {
             var score = 0.0
             var best = Double.NEGATIVE_INFINITY
             var boundary = coarse
+            var followsWeakBest = false
             // The new pulse starts at the cut. Until then the nearest old beat represents each instant.
             while (cut <= hi) {
+                val incoming = strength(cut)
                 if (score > best) {
                     best = score
                     boundary = cut.roundToLong()
+                    followsWeakBest = incoming < 0.35 * rightMean
+                } else if (followsWeakBest) {
+                    if (best - score <= 0.25 * right.period && incoming >= 0.50 * rightMean) {
+                        boundary = cut.roundToLong()
+                    }
+                    followsWeakBest = false
                 }
                 val next = cut + right.period
-                score -= strength(cut) * right.period / rightMean
+                score -= incoming * right.period / rightMean
                 while (cut < next) {
                     val end = minOf(next, beat + left.period / 2)
                     score += strength(beat) * (end - cut) / leftMean

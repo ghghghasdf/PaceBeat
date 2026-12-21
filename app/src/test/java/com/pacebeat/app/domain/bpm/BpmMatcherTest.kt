@@ -6,7 +6,9 @@ import com.pacebeat.app.domain.model.SpeedMatchMode.MATCH_180
 import com.pacebeat.app.domain.model.SpeedMatchMode.MATCH_90
 import com.pacebeat.app.domain.model.TempoSegment
 import com.pacebeat.app.domain.model.Track
+import com.pacebeat.app.domain.model.TrackPlaybackPlan
 import com.pacebeat.app.domain.model.TrackSourceType
+import kotlin.math.abs
 import kotlin.math.roundToLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -97,21 +99,127 @@ class BpmMatcherTest {
 
     @Test fun phaseResetsAtAndJustAfterCutsKeepEachPlayoutIntervalOnTempo() {
         val song = dice.copy(
-            durationMs = 100_000,
+            durationMs = 108_000,
             beatsMs = listOf(73_359L, 73_817L, 74_000L) +
                 List(36) { (74_450 + it * 60_000.0 / 91.5).roundToLong() } +
-                listOf(98_000L, 98_605L, 99_063L)
+                98_000L + List(21) { (98_605 + it * 60_000.0 / 131).roundToLong() }
         )
-        val ticks = matcher.buildMetronomeTicks(song, 180, MATCH_180)
-        fun playout(ms: Double): Double {
-            val bridge = (ms - 74_000).coerceIn(0.0, 24_000.0)
-            return ((ms - bridge) * 131 + bridge * 183) / 180
+        val plan = matcher.buildPlaybackPlan(song, 180, FAST_FIRST, true)
+        checkCadence(plan)
+        assertEquals(74_000L, plan.segments[1].startMs)
+        assertEquals(97_829L, plan.segments.last().startMs)
+        checkCadence(plan, tolerance = 0.0, fromMs = 77_000)
+        song.beatsMs.filter { it in 77_000L until 98_000L || it >= 105_000L }.forEach {
+            checkBeat(plan, it.toDouble())
         }
-        org.junit.Assert.assertTrue(ticks.first().mediaTimeUs < 74_000_000 && ticks.last().mediaTimeUs > 98_000_000)
-        ticks.zipWithNext { a, b ->
-            val dt = playout(b.mediaTimeUs / 1000.0) - playout(a.mediaTimeUs / 1000.0)
-            assertEquals("interval after ${a.mediaTimeUs}us", 1000.0 / 3, dt, 1.0)
+    }
+
+    private fun measuredDice(
+        intro: Long, firstCut: Long, bridge: Long, bridgeBpm: Double, secondCut: Long, outro: Long
+    ): Track {
+        fun beats(first: Long, bpm: Double, end: Long) =
+            generateSequence(0) { it + 1 }.map { (first + it * 60_000.0 / bpm).roundToLong() }
+                .takeWhile { it < end }.toList()
+        return dice.copy(
+            durationMs = 165_011, analysisVersion = 5,
+            tempoSegments = listOf(
+                TempoSegment(0, firstCut, 131.0), TempoSegment(firstCut, secondCut, bridgeBpm),
+                TempoSegment(secondCut, 165_011, 131.0)
+            ),
+            beatsMs = beats(intro, 131.0, firstCut - 229) + firstCut +
+                beats(bridge, bridgeBpm, secondCut - 229) + beats(outro, 131.0, 165_011)
+        )
+    }
+
+    private fun checkBeat(plan: TrackPlaybackPlan, ms: Double, primary: Boolean = true) {
+        val tick = plan.ticks.minBy { abs(it.mediaTimeUs / 1000.0 - ms) }
+        assertEquals("beat at $ms", ms, tick.mediaTimeUs / 1000.0, 1.0)
+        assertEquals("accent at $ms", primary, tick.isPrimaryBeat)
+    }
+
+    @Test fun dicePhoneClampedBridgeAccentsAndEarlyReturnRelockToTheSong() {
+        val song = measuredDice(245, 74_448, 75_078, 91.09, 97_721, 97_721).copy(beatOffsetMs = 10)
+        assertEquals(345, song.beatsMs.size)
+        val plan = matcher.buildPlaybackPlan(song, 180, FAST_FIRST, true)
+        song.beatsMs.filter { it < 74_448 || it >= 102_301 }.forEach {
+            checkBeat(plan, it + 10.0)
         }
+        for (beat in song.beatsMs.filter { it in 75_078L until 97_721L }) {
+            checkBeat(plan, beat + 10.0)
+            checkBeat(plan, beat + 10.0 - 30_000.0 / 91.09, primary = false)
+        }
+        assertEquals(97_721L, plan.segments.last().startMs)
+        checkCadence(plan, 10)
+    }
+
+    @Test fun diceMp3AndAacLockBothCutsWithoutChangingRunnerCadence() {
+        for (song in listOf(
+            measuredDice(258, 74_460, 75_091, 91.09, 98_192, 98_192),
+            measuredDice(258, 74_456, 75_059, 90.84, 98_192, 98_192)
+        )) {
+            val plan = matcher.buildPlaybackPlan(song, 180, FAST_FIRST, true)
+            val bridge = plan.segments[1]
+            val first = song.tempoSegments[1].startMs
+            assertTrue(bridge.startMs in (song.beatsMs.last { it < first } + 1) until first)
+            assertTrue(bridge.endMs in (song.beatsMs.last { it < 98_192 } + 1) until 98_192)
+            val anchor = song.beatsMs.first { it > first }
+            checkBeat(plan, anchor - 60_000.0 / bridge.rawBpm)
+            checkCadence(plan, tolerance = 0.0, fromMs = song.beatsMs.last { it < first })
+            for (beat in song.beatsMs.filter { it > first }) {
+                checkBeat(plan, beat.toDouble())
+                if (beat < 98_192) checkBeat(plan, beat - 30_000.0 / bridge.rawBpm, primary = false)
+            }
+        }
+    }
+
+    @Test fun displayedMatchFollowsTheAdjustedCutsAtEachPosition() {
+        val song = measuredDice(258, 74_460, 75_091, 91.09, 98_192, 98_192)
+        for (shift in listOf(false, true)) {
+            val shifted = song.copy(halfBeatShift = shift)
+            val plan = matcher.buildPlaybackPlan(shifted, 180, FAST_FIRST, false)
+            assertEquals(plan.ticks, matcher.buildMetronomeTicks(shifted, 180, MATCH_180))
+            plan.segments.zipWithNext { left, right ->
+                for ((ms, expected) in listOf(left.endMs - 1 to left, right.startMs to right)) {
+                    val match = matcher.computeMatchForTrack(shifted, 180, FAST_FIRST, false, ms)
+                    assertEquals(expected.rawBpm, match.rawBpm, 0.0)
+                    assertEquals(expected.speed, match.speed, 0f)
+                    assertEquals(expected.pitch, match.pitch, 0f)
+                }
+            }
+        }
+    }
+
+    @Test fun shiftedPrimaryAndSecondaryBeatsFollowTheNewLatticeAfterFiltering() {
+        val song = track.copy(
+            isVariableTempo = true, durationMs = 12_200, halfBeatShift = true, beatOffsetMs = -300,
+            tempoSegments = listOf(TempoSegment(0, 1550, 120.0), TempoSegment(1550, 12_200, 150.0)),
+            beatsMs = listOf(0L, 500L, 1000L, 1500L) + List(26) { 1800L + it * 400L }
+        )
+        for ((mode, anchor) in listOf(MATCH_180 to 120.0, MATCH_90 to 120.0, MATCH_90 to 150.0)) {
+            val adjusted = song.copy(preferredMatchMode = mode, detectedBpm = anchor)
+            val plan = matcher.buildPlaybackPlan(adjusted, 180, FAST_FIRST, true)
+            assertEquals(1, plan.ticks.first().tickIndex)
+            checkCadence(plan, song.beatOffsetMs)
+            for (beat in song.beatsMs.takeLast(10)) {
+                checkBeat(plan, beat + 200.0 - 300)
+                if (mode == MATCH_90 && anchor == 150.0) checkBeat(plan, beat - 300.0, primary = false)
+            }
+        }
+    }
+
+    @Test fun consecutiveShortSegmentsRetargetAnUnfinishedPhaseCorrection() {
+        val song = track.copy(
+            isVariableTempo = true, durationMs = 10_000,
+            tempoSegments = listOf(
+                TempoSegment(0, 1000, 120.0), TempoSegment(1000, 1600, 120.0),
+                TempoSegment(1600, 1680, 150.0), TempoSegment(1680, 10_000, 120.0)
+            ),
+            beatsMs = listOf(0L, 500L, 1240L, 1610L) + List(17) { 1790L + it * 500L }
+        )
+        val plan = matcher.buildPlaybackPlan(song, 180, FAST_FIRST, true)
+        checkCadence(plan)
+        assertEquals(listOf(0L, 500_000L, 1_000_000L, 1_520_000L), plan.ticks.take(4).map { it.mediaTimeUs })
+        song.beatsMs.takeLast(5).forEach { checkBeat(plan, it.toDouble()) }
     }
 
     @Test fun runnerPhaseAndFootstepsAreContinuousAcrossBothDiceOctaveChanges() {
@@ -328,9 +436,28 @@ class BpmMatcherTest {
         assertEquals(listOf(0L, 300L, 600L, 900L, 1300L, 1700L),
             slow.map { it.mediaTimeUs / 1000 })
         assertEquals(slow, slow.filter { it.isPrimaryBeat })
-        assertEquals(listOf(0L, 600L, 1100L, 1500L, 1900L),
-            matcher.buildMetronomeTicks(variable, 180, MATCH_180).map { it.mediaTimeUs / 1000 })
-        checkCadence(variable, 900)
+        val longer = variable.copy(
+            durationMs = 8900,
+            tempoSegments = listOf(variable.tempoSegments.first(), TempoSegment(900, 8900, 150.0)),
+            beatsMs = variable.beatsMs + List(17) { 2100L + it * 400L }
+        )
+        val plan = matcher.buildPlaybackPlan(longer, 180, FAST_FIRST, true)
+        checkCadence(plan)
+        assertEquals(listOf(0L, 600L, 1100L), plan.ticks.take(3).map { it.mediaTimeUs / 1000 })
+        longer.beatsMs.takeLast(5).forEach { checkBeat(plan, it.toDouble()) }
+    }
+
+    @Test fun decimationCanMoveTheCutToAnIntermediateBeatWithoutChangingCadence() {
+        val song = track.copy(
+            detectedBpm = 190.0, durationMs = 3360, isVariableTempo = true,
+            beatsMs = listOf(0, 300, 600, 960, 1360, 1760, 2160, 2560, 2960),
+            tempoSegments = listOf(TempoSegment(0, 900, 200.0), TempoSegment(900, 3360, 150.0))
+        )
+        val plan = matcher.buildPlaybackPlan(song, 110, FAST_FIRST, true)
+        assertEquals(720L, plan.segments.last().startMs)
+        assertEquals(listOf(0L, 600L, 1360L, 2160L, 2960L), plan.ticks.map { it.mediaTimeUs / 1000 })
+        assertTrue(plan.ticks.all { it.isPrimaryBeat })
+        checkCadence(plan, tolerance = 0.0)
     }
 
     @Test fun subdividesSlowSongsAndDecimatesFastSongs() {
@@ -370,20 +497,45 @@ class BpmMatcherTest {
                 TempoSegment(boundary, 17000, 192.0)
             )
         )
-        checkCadence(variable, boundary)
+        val plan = matcher.buildPlaybackPlan(variable, 180, FAST_FIRST, true)
+        assertEquals(15200L, plan.segments.last().startMs)
+        checkCadence(plan, tolerance = 0.002)
+        checkBeat(plan, 15_200.0)
+        checkBeat(plan, 16_450.0)
+        checkBeat(plan, 16_762.5)
     }
 
-    private fun checkCadence(variable: Track, boundary: Long) {
-        val ticks = matcher.buildMetronomeTicks(variable, 180, MATCH_180)
-        val speedA = matcher.computeMatchForTrack(variable, 180, FAST_FIRST, true, 0).speed.toDouble()
-        val speedB = matcher.computeMatchForTrack(variable, 180, FAST_FIRST, true, boundary).speed.toDouble()
-        org.junit.Assert.assertTrue(ticks.first().mediaTimeUs < boundary * 1000 && ticks.last().mediaTimeUs > boundary * 1000)
-        fun playoutMs(ms: Double) =
-            if (ms <= boundary) ms / speedA else boundary / speedA + (ms - boundary) / speedB
-        val intervals = ticks.map { it.mediaTimeUs / 1000.0 }
-            .zipWithNext { t0, t1 -> playoutMs(t1) - playoutMs(t0) }
-        intervals.forEach { dt ->
-            assertEquals("playout interval across segment boundary", 1000.0 / 3, dt, 0.002)
+    @Test fun cutAlignmentUsesFullBeatFreeGapBeyondOneOutgoingPeriod() {
+        val beats = List(26) { it * 400L } + List(10) { 10_490L + it * 500L }
+        val song = track.copy(
+            durationMs = 16_000,
+            detectedBpm = 120.0,
+            isVariableTempo = true,
+            beatsMs = beats,
+            tempoSegments = listOf(
+                TempoSegment(0, 10_490, 150.0),
+                TempoSegment(10_490, 16_000, 120.0)
+            )
+        )
+        val plan = matcher.buildPlaybackPlan(song, 180, FAST_FIRST, true)
+        assertEquals(10_040L, plan.segments.last().startMs)
+        checkCadence(plan, tolerance = 0.0)
+        checkBeat(plan, 10_490.0)
+        checkBeat(plan, 14_990.0)
+    }
+
+    private fun checkCadence(
+        plan: TrackPlaybackPlan, offsetMs: Int = 0, tolerance: Double = 0.04, fromMs: Long = 0
+    ) {
+        val period = 60_000.0 / plan.targetBpm
+        fun playout(ms: Double) = plan.segments.sumOf {
+            (ms.coerceIn(it.startMs.toDouble(), it.endMs.toDouble()) - it.startMs) / it.speed
+        }
+        plan.ticks.filter { it.mediaTimeUs >= (fromMs + offsetMs) * 1000 }.zipWithNext { a, b ->
+            assertEquals(a.tickIndex + 1, b.tickIndex)
+            val dt = playout(b.mediaTimeUs / 1000.0 - offsetMs) - playout(a.mediaTimeUs / 1000.0 - offsetMs)
+            assertEquals("interval after ${a.mediaTimeUs}us", period, dt, period * tolerance + 0.002)
         }
     }
+
 }

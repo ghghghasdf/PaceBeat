@@ -12,7 +12,9 @@ import com.pacebeat.app.domain.model.TrackPlaybackPlan
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.roundToLong
 import kotlin.math.sin
@@ -69,14 +71,13 @@ class BpmMatcher : BpmMatchCalculator {
         )
     }
 
-    private fun Track.segmentIndex(positionMs: Long): Int {
-        if (!effectiveVariableTempo) return 0
-        val index = tempoSegments.binarySearchBy(positionMs) { it.startMs }
-        return if (index >= 0) index else (-index - 2).coerceAtLeast(0)
+    private fun <T> List<T>.segmentAt(positionMs: Long, start: (T) -> Long): T {
+        val index = binarySearchBy(positionMs, selector = start)
+        return this[if (index >= 0) index else (-index - 2).coerceAtLeast(0)]
     }
 
     override fun bpmAtPosition(track: Track, positionMs: Long) =
-        if (track.effectiveVariableTempo) track.tempoSegments[track.segmentIndex(positionMs)].bpm
+        if (track.effectiveVariableTempo) track.tempoSegments.segmentAt(positionMs) { it.startMs }.bpm
         else track.detectedBpm ?: 180.0
 
     private fun Track.anchorBpm(targetBpm: Int) =
@@ -90,7 +91,8 @@ class BpmMatcher : BpmMatchCalculator {
         pitchLock: Boolean, positionMs: Long
     ): BpmMatchComputation {
         val mode = track.mode(targetBpm, strategy)
-        val segment = playbackSegments(track, targetBpm, mode, pitchLock)[track.segmentIndex(positionMs)]
+        val segments = playbackSegments(track, targetBpm, mode, pitchLock)
+        val segment = segments.segmentAt(positionMs) { it.startMs }
         return BpmMatchComputation(
             segment.rawBpm, segment.normalizedBpm, segment.octaveExponent, mode,
             segment.speed, segment.pitch, targetBpm
@@ -160,6 +162,102 @@ class BpmMatcher : BpmMatchCalculator {
             }
             first = end
         }
+        if (track.beatsMs.isNotEmpty() && size >= 2) alignCuts(track)
+    }
+
+    private val SegmentPlaybackSpec.rate get() = rawBpm * ticksPerRawBeat / 60_000.0
+    private val SegmentPlaybackSpec.gridStep get() = minOf(1.0, ticksPerRawBeat)
+    private fun SegmentPlaybackSpec.shift(track: Track) = if (track.halfBeatShift) ticksPerRawBeat / 2 else 0.0
+
+    private fun Track.firstBeatIndex(segment: Int): Int {
+        val index = beatsMs.binarySearch(tempoSegments[segment].startMs)
+        return if (index >= 0) index else -index - 1
+    }
+
+    private fun Track.beatAnchor(segment: Int, first: Int = firstBeatIndex(segment)): Long? {
+        val original = tempoSegments[segment]
+        val b0 = beatsMs.getOrNull(first)?.takeIf { it < original.endMs } ?: return null
+        val b1 = beatsMs.getOrNull(first + 1)
+        // A stored grid can have its leading beat clamped to the analysis cut.
+        return if (segment > 0 && b1 != null && b1 < original.endMs &&
+            abs(b1 - b0 - 60_000.0 / original.bpm) > 2.0
+        ) b1 else b0
+    }
+
+    private data class RunnerClock(var next: Double, var residual: Double = 0.0) {
+        fun advance() {
+            val pull = residual.coerceIn(-0.04, 0.04)
+            next += 1.0 + pull
+            residual -= pull
+        }
+
+        fun retarget(anchorDistance: Double, step: Double, shift: Double): Int {
+            val phase = anchorDistance - next
+            val error = phase - shift % step
+            val wrapped = error - ceil(error / step - 0.5) * step
+            residual = if (abs(wrapped) > 0.002) wrapped else 0.0
+            return (phase + shift - wrapped).roundToLong().toInt()
+        }
+    }
+
+    private fun MutableList<SegmentPlaybackSpec>.alignCuts(track: Track) {
+        val beats = track.beatsMs
+        val clock = RunnerClock(0.0)
+        for (i in 0 until lastIndex) {
+            val left = this[i]
+            val right = this[i + 1]
+            val cut = left.endMs
+            if (cut <= beats.first()) continue
+            val first = track.firstBeatIndex(i + 1)
+            val a = beats[first - 1]
+            val anchor = track.beatAnchor(i + 1, first)
+            clock.next = if (left.startMs <= beats.first()) {
+                left.shift(track) - (first - 1) * left.ticksPerRawBeat - (cut - a) * left.rate
+            } else clock.next - (cut - left.startMs) * left.rate
+            val start = if (anchor != null && a >= left.startMs && abs(left.rate - right.rate) > 1e-9) {
+                val maxShift = (60_000.0 / left.rawBpm + 60_000.0 / right.rawBpm).toLong()
+                val lo = maxOf(a + 1, left.startMs + 1, cut - maxShift)
+                val hi = minOf(beats[first], right.endMs - 1, cut + maxShift)
+                closestCut(left, right, anchor, right.shift(track), lo, hi, clock.copy())
+            } else cut
+            if (start != cut) {
+                this[i] = left.copy(endMs = start)
+                this[i + 1] = right.copy(startMs = start)
+                clock.next -= (start - cut) * left.rate
+            }
+            while (clock.next < 0.0 && clock.residual != 0.0) clock.advance()
+            if (clock.next < 0.0) clock.next += ceil(-clock.next)
+            if (anchor != null) clock.retarget((anchor - start) * right.rate, right.gridStep, right.shift(track))
+        }
+    }
+
+    private fun closestCut(
+        left: SegmentPlaybackSpec, right: SegmentPlaybackSpec, anchor: Long, shift: Double,
+        lo: Long, hi: Long, clock: RunnerClock
+    ): Long {
+        val cut = left.endMs
+        val step = right.gridStep
+        val slope = (left.rate - right.rate) / step
+        var best: Long? = null
+        var lower = lo
+        // Between pending pulls the anchor phase is affine in the cut. Only integral levels lock.
+        while (lower <= hi) {
+            val upper = if (clock.residual == 0.0) hi else minOf(hi, floor(cut + clock.next / left.rate).toLong())
+            val level = ((anchor - cut) * right.rate - clock.next - shift % step) / step
+            val atLo = level + (lower - cut) * slope
+            val atHi = level + (upper - cut) * slope
+            val min = ceil(minOf(atLo, atHi))
+            val max = floor(maxOf(atLo, atHi))
+            if (lower <= upper && min <= max) {
+                val n = level.roundToLong().toDouble().coerceIn(min, max)
+                val candidate = (cut + (n - level) / slope).roundToLong().coerceIn(lower, upper)
+                if (best == null || abs(candidate - cut) < abs(best - cut)) best = candidate
+            }
+            if (upper == hi) break
+            lower = maxOf(lower, upper + 1)
+            clock.advance()
+        }
+        return best ?: cut
     }
 
     private fun weightedMedian(regime: List<TempoSegment>): Double {
@@ -198,31 +296,47 @@ class BpmMatcher : BpmMatchCalculator {
         track: Track, mode: SpeedMatchMode, segments: List<SegmentPlaybackSpec>
     ): List<MetronomeTick> = buildList {
         val beats = track.beatsMs
-        val shift = if (!track.halfBeatShift) 0.0 else if (mode == SpeedMatchMode.MATCH_90) 1.0 else 0.5
+        val lockPhase = track.effectiveVariableTempo && beats.isNotEmpty() && segments.size >= 2
+        val shift = when {
+            !track.halfBeatShift -> 0.0
+            lockPhase -> segments.first().shift(track)
+            mode == SpeedMatchMode.MATCH_90 -> 1.0
+            else -> 0.5
+        }
         var index = 0
-        var next = shift
+        val clock = RunnerClock(shift)
         var primaryOrigin = 0
         var q = segments.first().ticksPerRawBeat
+        var segmentIndex = 0
+        var activeSegment = 0
 
         // Carry distance to the next runner tick, not a fraction of the old song beat.
         fun interval(start: Double, stop: Double, segment: SegmentPlaybackSpec, count: Double, last: Boolean = false) {
-            if (q != segment.ticksPerRawBeat) {
-                q = segment.ticksPerRawBeat
-                primaryOrigin = index
+            if (activeSegment != segmentIndex) {
+                activeSegment = segmentIndex
+                if (q != segment.ticksPerRawBeat) {
+                    q = segment.ticksPerRawBeat
+                    primaryOrigin = index
+                }
+                val anchor = if (lockPhase) track.beatAnchor(segmentIndex) else null
+                if (anchor != null) {
+                    primaryOrigin = index + clock.retarget(
+                        (anchor - start) * segment.rate, segment.gridStep, segment.shift(track)
+                    )
+                }
             }
             val end = if (last) count + shift else count
-            while (next < end) {
-                val ms = start + (stop - start) * next / count
+            while (clock.next < end) {
+                val ms = start + (stop - start) * clock.next / count
                 val us = (ms * 1000).roundToLong() + track.beatOffsetMs * 1000L
                 val primary = q <= 1.0 || (index - primaryOrigin) % q.toInt() == 0
                 if (us >= 0) add(MetronomeTick(us, primary, index))
                 index++
-                next++
+                clock.advance()
             }
-            next -= count
+            clock.next -= count
         }
 
-        var segmentIndex = 0
         val useFixedPhase = track.isVariableTempo && track.disableVariableTempo
         var start = when {
             beats.isEmpty() -> 0.0
@@ -248,11 +362,14 @@ class BpmMatcher : BpmMatchCalculator {
             val segment = segments[segmentIndex]
             val end = beats.getOrNull(i + 1)
             val period = 60_000.0 / segment.rawBpm
-            // A phase reset can truncate either side of a cut. Two rounded timestamps differ by up to 1 ms.
             val afterCut = segmentIndex > 0 && (beats.getOrNull(i - 1) ?: beat) <= segment.startMs
             val reachesCut = end != null && segmentIndex < segments.lastIndex && segment.endMs <= end
-            if (track.effectiveVariableTempo && end == null) {
+            // Once a cut leaves fractional phase, rounded or clamped beat intervals must not overwrite it.
+            val offGrid = afterCut && (track.beatAnchor(segmentIndex) != segment.startMs ||
+                (clock.next - segment.shift(track)) % segment.gridStep != 0.0)
+            if (lockPhase && (offGrid || end == null)) {
                 integrateUntil(track.durationMs.toDouble())
+                return@buildList
             } else if (end != null && (reachesCut || afterCut && abs(end - beat - period) > 1.0)) {
                 integrateUntil(end.toDouble())
             } else {
@@ -260,7 +377,7 @@ class BpmMatcher : BpmMatchCalculator {
                 val stop = when {
                     end == null -> beats.getOrNull(i - 1)?.let { start + (beat - it) } ?: predicted
                     // A mid-beat cut leaves fractional phase; don't add millisecond measurement rounding.
-                    next % minOf(segment.ticksPerRawBeat, 0.5) != 0.0 && predicted.roundToLong() == end -> predicted
+                    clock.next % minOf(segment.ticksPerRawBeat, 0.5) != 0.0 && predicted.roundToLong() == end -> predicted
                     else -> end.toDouble()
                 }
                 interval(start, stop, segment, segment.ticksPerRawBeat, end == null)

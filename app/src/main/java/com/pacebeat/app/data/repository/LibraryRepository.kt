@@ -46,7 +46,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-const val CURRENT_ANALYSIS_VERSION = 5
+const val CURRENT_ANALYSIS_VERSION = 6
 
 internal class PlaylistGenerations {
     private val playlistGenerations = ConcurrentHashMap<String, Long>()

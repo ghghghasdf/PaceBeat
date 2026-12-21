@@ -235,6 +235,21 @@ class BeatAnalyzerTest {
         assertEquals(24000.0, fast.startMs.toDouble(), 450.0)
     }
 
+    @Test fun silentSlotBeforeFastPulseDoesNotStartTheSegment() {
+        val times = clicks(0, 24000, 100) + clicks(24300, 48000, 150)
+        val result = analyzer.analyzePcm(render(times, 48), rate)
+        assertEquals(2, result.tempoSegments.size)
+        assertEquals(24300.0, result.tempoSegments.last().startMs.toDouble(), 15.0)
+    }
+
+    @Test fun louderSecondBeatDoesNotDelayAnAudibleTransition() {
+        val times = clicks(0, 24000, 120) + clicks(24000, 48000, 100)
+        val samples = render(times, 48) { if (it == 24600.0) 2.0 else 0.7 }
+        val result = analyzer.analyzePcm(samples, rate)
+        assertEquals(2, result.tempoSegments.size)
+        assertEquals(24000.0, result.tempoSegments.last().startMs.toDouble(), 15.0)
+    }
+
     @Test fun sustainedFourThirdsChangePreservesTheDominantTempoCluster() {
         val times = clicks(0, 20000, 120) + clicks(20000, 50000, 160) + clicks(50000, 67000, 118)
         val result = analyzer.analyzePcm(render(times, 67), rate)
