@@ -23,6 +23,7 @@ import com.pacebeat.app.domain.contract.LibraryStore
 import com.pacebeat.app.domain.contract.PlaybackController
 import com.pacebeat.app.domain.contract.SettingsStore
 import com.pacebeat.app.domain.log.DiagnosticLog
+import com.pacebeat.app.domain.model.AnalysisStatus
 import com.pacebeat.app.domain.model.AppSettings
 import com.pacebeat.app.domain.model.MetronomeConfig
 import com.pacebeat.app.domain.model.MetronomeSound
@@ -161,9 +162,40 @@ class PlaybackManager internal constructor(
     private var order = emptyList<Int>()
     private var gridTrack: Track? = null
     private var lastPlan: TrackPlaybackPlan? = null
+    private var nextSlotCounter = 0
+    private var currentSlotId = 0
+    private var preloadJob: Job? = null
+    private var preloadTargetKey: Pair<Int, String>? = null
+    private var failedPreload: FailedPreload? = null
+    private var queuedNext: QueuedNext? = null
+
+    private data class FailedPreload(
+        val currentSlotId: Int,
+        val queueIndex: Int,
+        val trackId: String,
+        val sourceUri: String,
+        val cachedFilePath: String?,
+        val wasReady: Boolean
+    ) {
+        fun matches(slot: Int, index: Int?, target: Track?) =
+            currentSlotId == slot && queueIndex == index && target != null && trackId == target.id &&
+                sourceUri == target.sourceUri && cachedFilePath == target.cachedFilePath &&
+                (wasReady || target.analysisStatus != AnalysisStatus.READY)
+    }
+
+    private data class QueuedNext(
+        val slotId: Int,
+        val queueIndex: Int,
+        val track: Track,
+        val plan: TrackPlaybackPlan,
+        val audioPlan: TrackAudioPlan
+    )
+
+    private fun allocateSlotId(): Int = ++nextSlotCounter
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
+            if (prepared) commitIfTransitioned(player)
             val ended = events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) &&
                 player.playbackState == Player.STATE_ENDED
             val mediaId = player.currentMediaItem?.mediaId
@@ -267,6 +299,8 @@ class PlaybackManager internal constructor(
     }
 
     private fun playbackFailed(error: Exception) {
+        failedPreload = null
+        cancelQueuedNext(removeFromPlayer = false)
         PlaybackBridge.setTempoSchedule(null)
         prepared = false
         ui = ui.copy(isPlaying = false, isBuffering = false, errorMessage = error.message ?: "재생 실패")
@@ -284,6 +318,8 @@ class PlaybackManager internal constructor(
 
     private fun resetPreparation() {
         preparation?.cancel()
+        failedPreload = null
+        cancelQueuedNext(removeFromPlayer = false)
         PlaybackBridge.setTempoSchedule(null)
         prepared = false
     }
@@ -331,22 +367,12 @@ class PlaybackManager internal constructor(
                     ui = ui.copy(durationMs = ready.durationMs)
                     ready
                 }
-                val uri = track.cachedFilePath?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
-                    ?: Uri.parse(track.sourceUri)
-                val artworkUri = withContext(artworkDispatcher) {
-                    runCatching { resolveArtworkUri(track, ::extractLocalArtwork) }.getOrNull()
-                }
-                val metadata = MediaMetadata.Builder()
-                    .setTitle(track.title)
-                    .setArtist(track.artist)
-                    .setArtworkUri(artworkUri)
-                    .build()
-                val item = MediaItem.Builder().setMediaId(track.id).setUri(uri)
-                    .setMediaMetadata(metadata)
-                    .build()
+                val slotId = allocateSlotId()
+                val item = buildMediaItem(track, artworkUri(track), slotId)
                 val player = connect()
                 ensureActive()
                 player.setMediaItems(listOf(item), 0, 0L)
+                currentSlotId = slotId
                 prepared = true
                 refreshPlayback()
                 player.playWhenReady = playWhenReady
@@ -372,6 +398,22 @@ class PlaybackManager internal constructor(
                 runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
             }
         }
+    }
+
+    private suspend fun artworkUri(track: Track) = withContext(artworkDispatcher) {
+        runCatching { resolveArtworkUri(track, ::extractLocalArtwork) }.getOrNull()
+    }
+
+    private fun buildMediaItem(track: Track, artworkUri: Uri?, slotId: Int): MediaItem {
+        val uri = track.cachedFilePath?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
+            ?: Uri.parse(track.sourceUri)
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artist)
+            .setArtworkUri(artworkUri)
+            .setTrackNumber(slotId)
+            .build()
+        return MediaItem.Builder().setMediaId(track.id).setUri(uri).setMediaMetadata(metadata).build()
     }
 
     private fun extractLocalArtwork(track: Track): Uri? {
@@ -402,10 +444,181 @@ class PlaybackManager internal constructor(
         ui = updated.ui
         if (track.id != previous.currentTrack?.id) {
             load(ui.currentIndex, playWhenReady = if (prepared) controller?.playWhenReady == true else previous.isBuffering)
-        } else if (track != previous.currentTrack) {
-            if (track.durationMs > 0) ui = ui.copy(durationMs = track.durationMs)
-            if (prepared) refreshPlayback()
+        } else {
+            if (track != previous.currentTrack && track.durationMs > 0) ui = ui.copy(durationMs = track.durationMs)
+            reconcileNext(track != previous.currentTrack)
         }
+    }
+
+    private fun resolveNextQueueIndex(): Int? {
+        if (order.isEmpty() || ui.currentIndex !in ui.queue.indices) return null
+        if (ui.repeatMode == RepeatMode.ONE) return ui.currentIndex
+        val next = order.indexOf(ui.currentIndex) + 1
+        return when {
+            next in order.indices -> order[next]
+            ui.repeatMode == RepeatMode.ALL -> order[next.mod(order.size)]
+            else -> null
+        }
+    }
+
+    private fun reconcileNext(currentChanged: Boolean = false) {
+        val index = resolveNextQueueIndex()
+        val target = index?.let { ui.queue[it] }
+        if (failedPreload?.matches(currentSlotId, index, target) == false) failedPreload = null
+        val next = queuedNext
+        var refresh = currentChanged
+        if (next != null && index != null && target != null && target.id == next.track.id &&
+            target.cachedFilePath == next.track.cachedFilePath
+        ) {
+            queuedNext = next.copy(queueIndex = index)
+            if (target != next.track) refresh = true
+        } else if (next != null || (preloadJob != null && preloadTargetKey != (index to target?.id))) {
+            cancelQueuedNext(removeFromPlayer = true)
+        }
+        if (prepared && refresh) refreshPlayback()
+        connectedPlayer()?.let(::maybePreloadNext)
+    }
+
+    private fun cancelPreloadJob() {
+        preloadJob?.cancel()
+        preloadJob = null
+        preloadTargetKey = null
+    }
+
+    private fun removeUpcomingItems(player: Player) {
+        while (player.mediaItemCount > 1) player.removeMediaItem(player.mediaItemCount - 1)
+    }
+
+    private fun cancelQueuedNext(removeFromPlayer: Boolean) {
+        cancelPreloadJob()
+        val old = queuedNext
+        queuedNext = null
+        PlaybackBridge.clearNextPlan(old?.slotId)
+        if (removeFromPlayer && old != null) {
+            val player = connectedPlayer() ?: return
+            if (player.currentMediaItemIndex == 0) removeUpcomingItems(player)
+        }
+    }
+
+    private fun buildNext(slotId: Int, index: Int, track: Track, previous: QueuedNext? = null): QueuedNext {
+        val plan = bpmCalculator.buildPlaybackPlan(
+            track, settings.targetBpm, settings.defaultSpeedStrategy, settings.defaultPitchLock
+        )
+        val schedule = previous?.audioPlan?.schedule?.takeIf { previous.plan.segments == plan.segments }
+            ?: TempoSchedule(plan.segments)
+        val audioPlan = TrackAudioPlan(slotId, track.id, schedule, plan.ticks, plan.targetBpm)
+        return QueuedNext(slotId, index, track, plan, audioPlan)
+    }
+
+    private fun maybePreloadNext(player: Player) {
+        if (!prepared || !player.playWhenReady || player.playbackState != Player.STATE_READY) return
+        val duration = player.duration.takeIf { it > 0L } ?: ui.currentTrack?.durationMs ?: 0L
+        if (duration <= 0L) return
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val schedule = PlaybackBridge.tempoSchedule
+        val remainingOutputMs = if (schedule != null) {
+            schedule.outputFramesBetween(position * 1_000L, duration * 1_000L, 1_000).toLong()
+        } else {
+            ((duration - position).coerceAtLeast(0L) / ui.currentSpeed.coerceAtLeast(0.25f)).toLong()
+        }
+        if (remainingOutputMs > PRELOAD_LEAD_MS) return
+        val nextIndex = resolveNextQueueIndex()
+        if (nextIndex == null) {
+            if (queuedNext != null || preloadJob != null) cancelQueuedNext(removeFromPlayer = true)
+            return
+        }
+        val nextTrack = ui.queue[nextIndex]
+        if (queuedNext?.queueIndex == nextIndex && queuedNext?.track?.id == nextTrack.id) return
+        val key = nextIndex to nextTrack.id
+        if (failedPreload?.matches(currentSlotId, nextIndex, nextTrack) == true) return
+        if (preloadJob?.isActive == true && preloadTargetKey == key) return
+        cancelQueuedNext(removeFromPlayer = true)
+        val expectedCurrentSlotId = currentSlotId
+        preloadTargetKey = key
+        preloadJob = main.launch(Dispatchers.Main) {
+            val wakeLock = acquirePrepWakeLock()
+            try {
+                val ready = libraryStore.ensureTrackReady(nextTrack.id).getOrThrow()
+                ensureActive()
+                val entry = ui.queue.getOrNull(nextIndex) ?: return@launch
+                if (entry.id != ready.id) return@launch
+                if (entry != ready) {
+                    replaceTrack(ready)
+                    if (ui.currentTrack?.id == ready.id) refreshPlayback()
+                }
+                val artworkUri = artworkUri(ready)
+                ensureActive()
+                if (!prepared || currentSlotId != expectedCurrentSlotId || resolveNextQueueIndex() != nextIndex) {
+                    return@launch
+                }
+                val latest = ui.queue.getOrNull(nextIndex)?.takeIf { it.id == ready.id } ?: return@launch
+                val activePlayer = connectedPlayer() ?: return@launch
+                if (activePlayer.currentMediaItemIndex != 0) return@launch
+                val slotId = allocateSlotId()
+                val next = buildNext(slotId, nextIndex, latest)
+                val item = buildMediaItem(latest, artworkUri, slotId)
+                PlaybackBridge.setNextPlan(next.audioPlan)
+                try {
+                    removeUpcomingItems(activePlayer)
+                    activePlayer.addMediaItem(item)
+                } catch (error: Exception) {
+                    PlaybackBridge.clearNextPlan(slotId)
+                    throw error
+                }
+                queuedNext = next
+                DiagnosticLog.record("Player", "preload queued title=${latest.title} index=$nextIndex slot=$slotId")
+            } catch (error: Exception) {
+                ensureActive()
+                if (currentSlotId == expectedCurrentSlotId) {
+                    val latest = ui.queue.getOrNull(nextIndex)?.takeIf { it.id == nextTrack.id } ?: nextTrack
+                    failedPreload = FailedPreload(
+                        expectedCurrentSlotId, nextIndex, nextTrack.id, nextTrack.sourceUri,
+                        latest.cachedFilePath, nextTrack.analysisStatus == AnalysisStatus.READY
+                    )
+                }
+                DiagnosticLog.record("Player", "preload failed title=${nextTrack.title} ${error.javaClass.simpleName}")
+            } finally {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+                if (preloadJob == coroutineContext[Job]) {
+                    preloadJob = null
+                    preloadTargetKey = null
+                }
+            }
+        }
+    }
+
+    private fun commitIfTransitioned(player: Player) {
+        val next = queuedNext ?: return
+        val item = player.currentMediaItem ?: return
+        val slotId = item.mediaMetadata.trackNumber
+        if (player.currentMediaItemIndex > 0 && item.mediaId == next.track.id &&
+            (slotId == null || slotId == next.slotId)
+        ) commitGaplessTransition(player)
+    }
+
+    private fun commitGaplessTransition(player: Player) {
+        val next = queuedNext ?: return
+        failedPreload = null
+        queuedNext = null
+        cancelPreloadJob()
+        val index = if (ui.queue.getOrNull(next.queueIndex)?.id == next.track.id) next.queueIndex
+            else ui.queue.indexOfFirst { it.id == next.track.id }
+        val track = ui.queue.getOrNull(index) ?: next.track
+        currentSlotId = next.slotId
+        while (player.currentMediaItemIndex > 0 && player.mediaItemCount > 1) player.removeMediaItem(0)
+        val promoted = if (track == next.track) next else buildNext(next.slotId, index, track, next)
+        PlaybackBridge.promoteNextToCurrent(next.slotId, promoted.audioPlan, mixConfig())
+        ui = ui.copy(
+            currentIndex = index, currentTrack = track, positionMs = player.currentPosition.coerceAtLeast(0L),
+            durationMs = player.duration.takeIf { it > 0L } ?: track.durationMs,
+            pitchLock = settings.defaultPitchLock, isPlaying = player.isPlaying,
+            isBuffering = player.playbackState == Player.STATE_BUFFERING, errorMessage = null
+        )
+        gridTrack = track
+        lastPlan = promoted.plan
+        DiagnosticLog.record("Player", "gapless transition title=${track.title} index=$index slot=${next.slotId}")
+        refreshPlayback(promoted.plan)
+        syncPosition(player)
     }
 
     private fun replaceTrack(track: Track) {
@@ -422,11 +635,17 @@ class PlaybackManager internal constructor(
             positionMs = position, durationMs = player.duration.takeIf { it > 0L } ?: track.durationMs,
             isPlaying = player.isPlaying, isBuffering = player.playbackState == Player.STATE_BUFFERING
         ).atPlaybackHead(PlaybackBridge.tempoSchedule)
+        maybePreloadNext(player)
     }
 
-    private fun refreshPlayback() {
+    private fun mixConfig() = MetronomeConfig(
+        settings.metronomeEnabled, settings.songVolume, settings.metronomeVolume,
+        settings.metronomeSound, settings.accentPattern, emptyList(), settings.targetBpm
+    )
+
+    private fun refreshPlayback(promotedPlan: TrackPlaybackPlan? = null) {
         val track = ui.currentTrack?.takeIf { prepared }
-        val plan = track?.let {
+        val plan = promotedPlan ?: track?.let {
             bpmCalculator.buildPlaybackPlan(it, settings.targetBpm, settings.defaultSpeedStrategy, ui.pitchLock)
         }
         val previous = lastPlan
@@ -438,8 +657,17 @@ class PlaybackManager internal constructor(
                     plan.pitchLock == previous.pitchLock && plan.segments == previous.segments
             } ?: TempoSchedule(plan.segments)
         } else null
-        val changed = schedule !== currentSchedule
-        if (changed) PlaybackBridge.setTempoSchedule(schedule)
+        val changed = promotedPlan != null || schedule !== currentSchedule
+        val currentAudioPlan = if (track != null && plan != null && schedule != null) {
+            TrackAudioPlan(currentSlotId, track.id, schedule, plan.ticks, plan.targetBpm)
+        } else null
+        PlaybackBridge.setCurrentPlan(currentAudioPlan, mixConfig())
+        queuedNext?.let { next ->
+            val latest = ui.queue.getOrNull(next.queueIndex)?.takeIf { it.id == next.track.id } ?: next.track
+            val updated = buildNext(next.slotId, next.queueIndex, latest, next)
+            queuedNext = updated
+            PlaybackBridge.setNextPlan(updated.audioPlan)
+        }
         val head = ui.atPlaybackHead(schedule)
         if (track != null && plan != null && (changed || track != gridTrack)) {
             DiagnosticLog.record(
@@ -459,21 +687,15 @@ class PlaybackManager internal constructor(
             metronomeEnabled = settings.metronomeEnabled,
             songVolume = settings.songVolume, metronomeVolume = settings.metronomeVolume
         )
-        PlaybackBridge.updateConfig(
-            MetronomeConfig(
-                settings.metronomeEnabled, settings.songVolume, settings.metronomeVolume,
-                settings.metronomeSound, settings.accentPattern, plan?.ticks.orEmpty()
-            )
-        )
         val player = controller ?: return
-        if (changed && track?.effectiveVariableTempo == false && schedule != null) {
+        if (changed && schedule != null && (promotedPlan != null || track?.effectiveVariableTempo == false)) {
             val parameters = schedule.at(head.positionMs).parameters
             if (player.playbackParameters != parameters) player.playbackParameters = parameters
         }
     }
 
     internal fun isStaleMedia(playerMediaId: String?): Boolean =
-        ui.currentIndex >= 0 && (!prepared || playerMediaId != ui.currentTrack?.id)
+        ui.currentIndex >= 0 && (!prepared || (playerMediaId != ui.currentTrack?.id && playerMediaId != queuedNext?.track?.id))
 
     internal fun interceptExternalPlay(playerMediaId: String?): Boolean {
         if (!isStaleMedia(playerMediaId)) return false
@@ -502,6 +724,7 @@ class PlaybackManager internal constructor(
     override fun seekTo(positionMs: Long) = action {
         if (!prepared) return@action
         val player = controller ?: return@action
+        commitIfTransitioned(player)
         player.seekTo(positionMs.coerceAtLeast(0L))
         syncPosition(player)
     }
@@ -534,11 +757,13 @@ class PlaybackManager internal constructor(
     override fun toggleShuffle() = action {
         ui = ui.copy(shuffleEnabled = !ui.shuffleEnabled)
         rebuildOrder()
+        reconcileNext()
     }
 
     override fun cycleRepeatMode() = action {
         val modes = RepeatMode.entries
         ui = ui.copy(repeatMode = modes[(ui.repeatMode.ordinal + 1) % modes.size])
+        reconcileNext()
     }
 
     private fun editSettings(write: suspend SettingsStore.() -> Unit) = action {
@@ -635,5 +860,6 @@ class PlaybackManager internal constructor(
 
     private companion object {
         const val POLL_MS = 100L
+        const val PRELOAD_LEAD_MS = 20_000L
     }
 }

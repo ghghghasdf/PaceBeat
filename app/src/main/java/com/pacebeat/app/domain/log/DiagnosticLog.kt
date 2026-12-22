@@ -55,6 +55,7 @@ object DiagnosticLog {
             "Sink" -> "[Sink] anchor=${a}ms rawPts=${b}ms offset=${c.toLong()}ms"
             "Tempo" -> "[Tempo] pos=${a}ms segStart=${b}ms bpm=${"%.2f".format(Locale.US, c)} speed=${"%.4f".format(Locale.US, d)}"
             "Audio" -> "[Audio] applyParams speed=${"%.4f".format(Locale.US, c)} pitch=${"%.4f".format(Locale.US, d)}"
+            "Bridge" -> "[Bridge] pad=${a}ms nextFirst=${b}ms period=${"%.2f".format(Locale.US, c)}ms"
             else -> "[$tag] $a $b $c $d"
         }
     }

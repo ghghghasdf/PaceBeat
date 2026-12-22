@@ -186,7 +186,8 @@ data class MetronomeConfig(
     val metronomeVolume: Float = 0.75f,
     val sound: MetronomeSound = MetronomeSound.WOODBLOCK,
     val accentPattern: AccentPattern = AccentPattern.TWO_BEAT_LR,
-    val ticks: List<MetronomeTick> = emptyList()
+    val ticks: List<MetronomeTick> = emptyList(),
+    val targetBpm: Int = 0
 )
 
 data class BatchAnalysisProgress(

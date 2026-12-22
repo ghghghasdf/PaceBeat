@@ -72,7 +72,7 @@ class PaceBeatPlaybackService : MediaSessionService() {
                 context: Context,
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink = PaceBeatAudioSink(context, chain, enableFloatOutput)
+            ): AudioSink = PaceBeatAudioSink(context, chain, false)
         }
         val attributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -123,7 +123,7 @@ class PaceBeatPlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
-    // Only the prepared item is in ExoPlayer; headset skips must prepare the next queue entry first.
+    // Headset skips follow the app queue, not the limited ExoPlayer preload window.
     internal class QueuePlayer(player: Player) : ForwardingPlayer(player) {
         override fun prepare() {
             if (!PlaybackBridge.isStaleMedia(currentMediaItem?.mediaId)) super.prepare()
@@ -156,6 +156,7 @@ class PaceBeatPlaybackService : MediaSessionService() {
 
         override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands()
             .buildUpon()
+            .removeAll(Player.COMMAND_SET_REPEAT_MODE, Player.COMMAND_SET_SHUFFLE_MODE)
             .addAll(
                 Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                 Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
@@ -163,6 +164,9 @@ class PaceBeatPlaybackService : MediaSessionService() {
             .build()
 
         override fun isCommandAvailable(command: Int) = availableCommands.contains(command)
+
+        override fun setRepeatMode(repeatMode: Int) = Unit
+        override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) = Unit
 
         override fun seekToNext() {
             PlaybackBridge.controller?.skipNext()

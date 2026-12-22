@@ -209,7 +209,7 @@ class MetronomeAudioProcessorTest {
     }
 
     private fun assertSpeedTransition(from: Float, to: Float, drainBeat: Int, nextBeat: Int) {
-        val chain = PaceBeatAudioProcessorChain()
+        val chain = PaceBeatAudioProcessorChain(normalizeToStereo = false)
         // Place ticks inside the expected frames, away from the rounding edge of 1.2f.
         chain.metronomeAudioProcessor.updateConfig(config.copy(ticks = listOf(
             MetronomeTick(745_010, true, 0), MetronomeTick(1_000_010, true, 1)
@@ -248,7 +248,7 @@ class MetronomeAudioProcessorTest {
     )
 
     private fun renderDice(ticks: List<MetronomeTick>): List<ShortArray> {
-        val chain = PaceBeatAudioProcessorChain()
+        val chain = PaceBeatAudioProcessorChain(normalizeToStereo = false)
         chain.metronomeAudioProcessor.updateConfig(config.copy(ticks = ticks))
         val speeds = listOf(180f / 131, 180f / 183, 180f / 131)
         chain.applyPlaybackParameters(PlaybackParameters(speeds.first(), 1f))
